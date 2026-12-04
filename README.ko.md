@@ -4,6 +4,10 @@
 
 > **가중치 수정 `0 GB` · 재학습 비용 `$0` · 속도 저하 `0%`로 `DeepSeek-V4.1-Flash` (`DeepSeek-V4.1-Flash-1017`)의 실전 추론·코딩·수학·과학 정확도를 끌어올리는 추론 엔진 레시피** — **5대 공인 풀세트 벤치마크 총 `5,962`회 생성**(`LiveCodeBench v6` 전 문항 175, `AIME 2024` 전 문항 30, `AIME 2025` 전 문항 30, `GPQA-Diamond` 전 문항 198, `Google IFEval` 전 문항 541, `MMLU-Pro` 210) 및 **공식 체크포인트 + 무검열(Abliterated) 체크포인트** 양쪽에서 검증 완료.
 
+![공인 풀세트 벤치마크 결과 요약](assets/chart1_hero_benchmarks.png)
+![무검열 모델 + IQ Boost vs 공식 순정 비교](assets/chart2_uncensored_comeback.png)
+![4단 디코딩 파이프라인 작동 원리](assets/chart3_how_it_works.png)
+
 ---
 
 ## 1. 직관적인 핵심 원리: 왜 순정 `DeepSeek-V4.1-Flash`는 원래 실력보다 점수가 낮았을까?

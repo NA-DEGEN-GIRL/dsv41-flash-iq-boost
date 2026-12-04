@@ -4,6 +4,10 @@
 
 > **Training-free, zero-weight-modification, zero-speed-penalty inference recipe for `DeepSeek-V4.1-Flash` (`DeepSeek-V4.1-Flash-1017`)** — verified across **5,962 completions on 5 full official benchmarks** (`LiveCodeBench v6` full 175, `AIME 2024` full 30, `AIME 2025` full 30, `GPQA-Diamond` full 198, `Google IFEval` full 541, plus `MMLU-Pro`) on both **Official** and **Uncensored / Abliterated** checkpoints.
 
+![Official Full-Split Benchmark Results](assets/chart1_hero_benchmarks.png)
+![Uncensored + IQ Boost vs Official Stock](assets/chart2_uncensored_comeback.png)
+![4-Stage Decoding Pipeline Architecture](assets/chart3_how_it_works.png)
+
 ---
 
 ## Why Does Stock `DeepSeek-V4.1-Flash` Underperform Its True Capability?
