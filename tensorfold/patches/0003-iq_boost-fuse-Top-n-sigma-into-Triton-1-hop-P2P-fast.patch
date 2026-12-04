@@ -1,0 +1,212 @@
+From 5374a7d1891434aefa49dcad9520d772956b5529 Mon Sep 17 00:00:00 2001
+From: NA-DEGEN-GIRL <noreply@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 15:45:00 +0900
+Subject: [PATCH 3/3] iq_boost: fuse Top-n*sigma into Triton + 1-hop P2P
+ fast_gather and guard caller answer_temp ceiling
+
+---
+ .../families/deepseek_v41/cuda/iq_boost.py    | 122 ++++++++++++++++--
+ tests/test_deepseek_v41_iq_boost.py           |  26 ++++
+ 2 files changed, 140 insertions(+), 8 deletions(-)
+
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+index adf4dc6..7039cac 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+@@ -539,19 +539,20 @@ def row_sampling(
+     think_open: bool,
+     answer_temp: float | None,
+ ) -> Sampling | None:
+-    """Effective Sampling for a row given its phase: unchanged inside <think> or when had_think is False;
+-    switches to ``answer_temp`` (None = greedy when answer_temp == 0.0) once </think> has closed."""
++    """Effective Sampling for a row given its phase: unchanged inside <think>, when had_think is False, or when
++    the caller explicitly asked for a temperature already <= ``answer_temp``; switches to ``answer_temp`` (None = greedy
++    when answer_temp == 0.0) once </think> has closed."""
+     if answer_temp is None or not had_think or think_open or base is None:
+         return base
+     if answer_temp <= 0.0:
+         return None
+-    if base.temperature == answer_temp:
++    if base.temperature <= answer_temp:
+         return base
+     return replace(base, temperature=float(answer_temp))
+ 
+ 
+ def _all_gather_f64_matrix(w: Any, mat: torch.Tensor) -> torch.Tensor:
+-    """Gather float64 [M, C] across TP ranks -> [world, M, C] in rank order (1-rank safe)."""
++    """Gather float64 [M, C] across TP ranks -> [world, M, C] in rank order (uses 1-hop WC P2P fast_gather when active)."""
+     M, C = mat.shape
+     comm = getattr(w, "comm", None)
+     world = int(getattr(w, "world", 1))
+@@ -559,18 +560,95 @@ def _all_gather_f64_matrix(w: Any, mat: torch.Tensor) -> torch.Tensor:
+         return mat.unsqueeze(0)
+     send = mat.contiguous().view(torch.float32).reshape(-1)
+     recv = torch.empty((world * send.numel(),), dtype=torch.float32, device=mat.device)
+-    comm.all_gather(send, recv)
++    fast = getattr(comm, "all_gather_fast", None)
++    if fast is not None:
++        fast(send, recv)
++    else:
++        comm.all_gather(send, recv)
+     return recv.view(world, M, 2 * C).view(torch.float64)
+ 
+ 
+-def apply_top_nsigma(
++@triton.jit
++def _nsigma_stats_kernel(
++    LOGITS,
++    ROWS,
++    STATS,
++    V_LOCAL: int,
++    STRIDE_R: int,
++    BLOCK: tl.constexpr,
++):
++    """Per-row [cnt, sum(z), sum(z^2), max(z)] in float64 across V_LOCAL vocabulary columns."""
++    m = tl.program_id(0).to(tl.int64)
++    row = tl.load(ROWS + m).to(tl.int64)
++    base = LOGITS + row * STRIDE_R
++    acc_cnt = tl.zeros((), dtype=tl.float64)
++    acc_s1 = tl.zeros((), dtype=tl.float64)
++    acc_s2 = tl.zeros((), dtype=tl.float64)
++    acc_mx = tl.full((), float("-inf"), dtype=tl.float64)
++    for col0 in range(0, V_LOCAL, BLOCK):
++        cols = col0 + tl.arange(0, BLOCK)
++        in_b = cols < V_LOCAL
++        z = tl.load(base + cols, mask=in_b, other=float("-inf")).to(tl.float64)
++        # Finite check: in_b and not +/-inf and not NaN (abs(z) < inf)
++        finite = in_b & (z == z) & (z > float("-inf")) & (z < float("inf"))
++        zf = tl.where(finite, z, 0.0)
++        z_mx = tl.where(finite, z, float("-inf"))
++        acc_cnt += tl.sum(tl.where(finite, 1.0, 0.0), axis=0)
++        acc_s1 += tl.sum(zf, axis=0)
++        acc_s2 += tl.sum(zf * zf, axis=0)
++        blk_mx = tl.max(z_mx, axis=0)
++        acc_mx = tl.maximum(acc_mx, blk_mx)
++    tl.store(STATS + m * 4 + 0, acc_cnt)
++    tl.store(STATS + m * 4 + 1, acc_s1)
++    tl.store(STATS + m * 4 + 2, acc_s2)
++    tl.store(STATS + m * 4 + 3, acc_mx)
++
++
++@triton.jit
++def _nsigma_mask_kernel(
++    LOGITS,
++    ROWS,
++    GATHERED,
++    V_LOCAL: int,
++    STRIDE_R: int,
++    M_ROWS: int,
++    NSIGMA: float,
++    WORLD: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """Mask row logits below global max(z) - n_sigma * std(z) to -inf in place on cloned buffer."""
++    m = tl.program_id(0).to(tl.int64)
++    blk = tl.program_id(1).to(tl.int64)
++    row = tl.load(ROWS + m).to(tl.int64)
++    g_cnt = tl.zeros((), dtype=tl.float64)
++    g_s1 = tl.zeros((), dtype=tl.float64)
++    g_s2 = tl.zeros((), dtype=tl.float64)
++    g_mx = tl.full((), float("-inf"), dtype=tl.float64)
++    for r in tl.static_range(WORLD):
++        off = (r * M_ROWS + m) * 4
++        g_cnt += tl.load(GATHERED + off + 0)
++        g_s1 += tl.load(GATHERED + off + 1)
++        g_s2 += tl.load(GATHERED + off + 2)
++        g_mx = tl.maximum(g_mx, tl.load(GATHERED + off + 3))
++    denom = tl.maximum(g_cnt, 1.0)
++    mean = g_s1 / denom
++    var = tl.maximum(g_s2 / denom - mean * mean, 0.0)
++    thresh = (g_mx - NSIGMA * tl.sqrt(var)).to(LOGITS.dtype.element_ty)
++    cols = blk * BLOCK + tl.arange(0, BLOCK)
++    in_b = cols < V_LOCAL
++    ptr = LOGITS + row * STRIDE_R + cols
++    val = tl.load(ptr, mask=in_b, other=float("-inf"))
++    kept = tl.where(val >= thresh, val, float("-inf"))
++    tl.store(ptr, kept, mask=in_b)
++
++
++def apply_top_nsigma_torch(
+     w: Any,
+     logits: torch.Tensor,
+     row_indices: Sequence[int],
+     n_sigma: float,
+ ) -> torch.Tensor:
+-    """Return a copy of ``logits`` where ``row_indices`` have tokens below ``max(z) - n_sigma * std(z)`` masked to -inf.
+-    Computes exact global max, mean, and std across TP vocabulary shards in fixed rank-0..world-1 order."""
++    """Reference PyTorch implementation of full-vocab ``max(z) - n_sigma * std(z)`` tail masking."""
+     if n_sigma <= 0.0 or not row_indices:
+         return logits
+     out = logits.clone()
+@@ -603,6 +681,34 @@ def apply_top_nsigma(
+     return out
+ 
+ 
++def apply_top_nsigma(
++    w: Any,
++    logits: torch.Tensor,
++    row_indices: Sequence[int],
++    n_sigma: float,
++) -> torch.Tensor:
++    """Return a copy of ``logits`` where ``row_indices`` have tokens below ``max(z) - n_sigma * std(z)`` masked to -inf.
++    Uses 2 fused Triton kernels + 1-hop WC P2P ``all_gather_fast`` on CUDA, falling back to PyTorch on CPU."""
++    if n_sigma <= 0.0 or not row_indices:
++        return logits
++    if not logits.is_cuda or logits.ndim != 2 or logits.stride(1) != 1:
++        return apply_top_nsigma_torch(w, logits, row_indices, n_sigma)
++    M = len(row_indices)
++    V_local = int(logits.shape[1])
++    out = logits.clone()
++    rows_t = torch.tensor([int(r) for r in row_indices], dtype=torch.int32, device=logits.device)
++    stats = torch.empty((M, 4), dtype=torch.float64, device=logits.device)
++    _nsigma_stats_kernel[(M,)](out, rows_t, stats, V_local, int(out.stride(0)), BLOCK=1024, num_warps=8)
++    gathered = _all_gather_f64_matrix(w, stats)             # [world, M, 4]
++    W = int(gathered.shape[0])
++    n_blk = (V_local + 1023) // 1024
++    _nsigma_mask_kernel[(M, n_blk)](
++        out, rows_t, gathered, V_local, int(out.stride(0)), M, float(n_sigma),
++        WORLD=W, BLOCK=1024, num_warps=4,
++    )
++    return out
++
++
+ # -- 3. Selective High-Entropy Soft Thinking (Continuous Concept Mixtures, CUDA-Graph Safe) ----------------------------
+ 
+ 
+diff --git a/tests/test_deepseek_v41_iq_boost.py b/tests/test_deepseek_v41_iq_boost.py
+index 05bce31..cf3a006 100644
+--- a/tests/test_deepseek_v41_iq_boost.py
++++ b/tests/test_deepseek_v41_iq_boost.py
+@@ -270,3 +270,29 @@ def test_deepconf_tracker_consensus_and_pruning():
+     ]
+     assert iq_boost.should_prune_straggler(3500, True, -0.5, done_valid, 4)
+     assert not iq_boost.should_prune_straggler(3500, False, -0.5, done_valid, 4)  # never prune once answering!
++
++
++def test_row_sampling_ceiling_and_fast_gather():
++    # Caller passing temperature=0.05 (already stricter than answer_temp=0.10) must NOT be widened to 0.10
++    strict_smp = Sampling(temperature=0.05, top_p=1.0, top_k=0, min_p=0.0, seed=7)
++    assert iq_boost.row_sampling(strict_smp, True, False, 0.10) == strict_smp
++
++    # Prefer all_gather_fast when communicator provides it
++    called = {"fast": 0}
++
++    class FastComm:
++        rank = 0
++        world = 2
++
++        def all_gather_fast(self, send: torch.Tensor, recv: torch.Tensor) -> None:
++            called["fast"] += 1
++            recv[:send.numel()].copy_(send)
++            recv[send.numel():].copy_(send)
++
++    w = SimpleNamespace(comm=FastComm(), world=2, vocab_offset=0)
++    mat = torch.tensor([[4.0, 1.0, 2.0, 3.0]], dtype=torch.float64)
++    got = iq_boost._all_gather_f64_matrix(w, mat)
++    assert called["fast"] == 1
++    assert got.shape == (2, 1, 4)
++    assert torch.equal(got[0], mat) and torch.equal(got[1], mat)
++
+-- 
+2.43.0
+

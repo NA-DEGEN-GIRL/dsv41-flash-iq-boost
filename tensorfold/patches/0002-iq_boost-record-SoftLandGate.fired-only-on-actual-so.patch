@@ -1,0 +1,40 @@
+From 716aad807c108a9981854da829ce9fdd89cb802f Mon Sep 17 00:00:00 2001
+From: NA-DEGEN-GIRL <noreply@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:03:43 +0900
+Subject: [PATCH 2/3] iq_boost: record SoftLandGate.fired only on actual
+ soft-land cut
+
+---
+ src/tensorfold/families/deepseek_v41/cuda/iq_boost.py | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+index d089d46..adf4dc6 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+@@ -284,19 +284,18 @@ class SoftLandGate:
+             pos = self.count + i + 1
+             if pos >= self.soft_start and tok in self.boundary_ids:
+                 fix = self.close_after_nl if tok in self.nl_ids else self.close
++                self.fired = True
+                 return i + 1, list(fix)
+             if pos >= self.hard_cut:
++                self.fired = True
+                 return i, list(self.close)
+         return None
+ 
+     def observe(self, token: int) -> None:
+         tok = int(token)
+         self.count += 1
+-        if tok in self.ends:
+-            self.open = False
+-        elif tok == self.think_end:
++        if tok in self.ends or tok == self.think_end:
+             self.open = False
+-            self.fired = True
+ 
+ 
+ class OverthinkLoopGuard:
+-- 
+2.43.0
+
