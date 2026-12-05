@@ -189,7 +189,9 @@ def adaptive_reserve_for(
         return 0
     if not adaptive:
         return min(br, mt // 3)
-    if mt >= 49152:
+    if mt >= 98304:
+        target = max(br, 8192)
+    elif mt >= 49152:
         target = max(br, 6144)
     elif mt >= 24576:
         target = max(br, 4096)

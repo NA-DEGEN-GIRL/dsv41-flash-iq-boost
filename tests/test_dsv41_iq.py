@@ -378,3 +378,9 @@ def test_round2_fp16_answer_temp_zero_and_monotonic_cues():
     ])
     assert win == 1
 
+    # 5. 128K (max_tokens=131072, effort=max) adaptive reserve scales to 8192 while keeping 64K at 6144
+    from dsv41_iq.core import adaptive_reserve_for
+    assert adaptive_reserve_for(1920, 65536, adaptive=True) == 6144
+    assert adaptive_reserve_for(1920, 131072, adaptive=True) == 8192
+
+

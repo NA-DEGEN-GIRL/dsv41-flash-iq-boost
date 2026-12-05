@@ -114,7 +114,7 @@ class IQConfig:
     index_topk: int = 0                 # 0: checkpoint default (512); else 512, 1024, 2048, 4096
     soft_land_reserve: int = 0          # 0: off; >0: base tokens reserved for post-</think> answer
     soft_land_two_stage: bool = True    # True: Stage-1 wrap-up cue ~512-640 tok before Stage-2 </think>
-    soft_land_adaptive: bool = True     # True: scale reserve up to 2560/4096/6144 at 16k/24k-32k/64k max_tokens
+    soft_land_adaptive: bool = True     # True: scale reserve up to 2560/4096/6144/8192 at 16k/24k-32k/48k-64k/128k max_tokens
     overthink_guard: bool = False       # True: OverthinkLoopGuard active on open <think>
     loop_pivot: bool = True             # True: Stage-1 loop pivot + summary window before Stage-2 </think>
     loop_v17_compat: bool = False       # True: legacy vprod17 16-gram thresholds without prompt n-gram exclusion
@@ -626,15 +626,17 @@ def adaptive_reserve_for(
     min_max_tokens: int = 2048,
 ) -> int:
     """Compute effective post-</think> token reserve.
-    When ``adaptive=True``, scales reserve with ``max_tokens`` so long code/derivation tasks at 24k-64k budgets
-    never truncate mid-function after landing (2560 @ 16k, 4096 @ 24k-32k, 6144 @ >=48k, capped at max_tokens // 3)."""
+    When ``adaptive=True``, scales reserve with ``max_tokens`` so long code/derivation tasks at 24k-128k+ budgets
+    never truncate mid-function after landing (2560 @ 16k, 4096 @ 24k-32k, 6144 @ 48k-64k, 8192 @ >=96k, capped at max_tokens // 3)."""
     mt = int(max_tokens)
     br = int(base_reserve)
     if br <= 0 or mt < int(min_max_tokens):
         return 0
     if not adaptive:
         return min(br, mt // 3)
-    if mt >= 49152:
+    if mt >= 98304:
+        target = max(br, 8192)
+    elif mt >= 49152:
         target = max(br, 6144)
     elif mt >= 24576:
         target = max(br, 4096)
