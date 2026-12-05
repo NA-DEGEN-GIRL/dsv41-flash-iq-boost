@@ -1,7 +1,7 @@
 From 716aad807c108a9981854da829ce9fdd89cb802f Mon Sep 17 00:00:00 2001
-From: NA-DEGEN-GIRL <noreply@users.noreply.github.com>
+From: Claude <noreply@anthropic.com>
 Date: Fri, 4 Dec 2026 01:03:43 +0900
-Subject: [PATCH 2/3] iq_boost: record SoftLandGate.fired only on actual
+Subject: [PATCH 2/7] iq_boost: record SoftLandGate.fired only on actual
  soft-land cut
 
 ---

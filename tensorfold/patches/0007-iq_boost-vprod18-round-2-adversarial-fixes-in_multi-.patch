@@ -1,0 +1,274 @@
+From 83f09f99553ddb3e845584084a58569b70af1557 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 12:35:59 +0900
+Subject: [PATCH 7/7] iq_boost(vprod18): round-2 adversarial fixes (in_multi
+ PromptFill parity, alphanumeric LUT safety, line-anchored cue monotonicity,
+ answer_loop_cut DeepConf filter)
+
+---
+ src/tensorfold/cuda/server.py                 |  5 +-
+ .../families/deepseek_v41/cuda/app.py         |  6 +-
+ .../families/deepseek_v41/cuda/iq_boost.py    | 48 +++++++++----
+ .../families/deepseek_v41/cuda/multi.py       |  1 +
+ .../families/deepseek_v41/cuda/prefill.py     |  8 ++-
+ tests/test_deepseek_v41_iq_boost.py           | 67 +++++++++++++++++++
+ 6 files changed, 114 insertions(+), 21 deletions(-)
+
+diff --git a/src/tensorfold/cuda/server.py b/src/tensorfold/cuda/server.py
+index 17388c0..33b128f 100644
+--- a/src/tensorfold/cuda/server.py
++++ b/src/tensorfold/cuda/server.py
+@@ -622,8 +622,9 @@ class App:
+             if finished:
+                 raw += closers[0]            # closed before the think split: a call ending an open think block answers
+             if chat and thinking:
+-                reasoning, answer = split_thinking(raw, finished=finished, close=close_at())
+-                reasoning = self._visible_reasoning(reasoning, finished)
++                close_pos = close_at()
++                reasoning, answer = split_thinking(raw, finished=finished, close=close_pos)
++                reasoning = self._visible_reasoning(reasoning, finished or (close_pos is not None))
+             else:
+                 reasoning, answer = "", raw
+             answer_raw[0] = answer
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/app.py b/src/tensorfold/families/deepseek_v41/cuda/app.py
+index fb56321..045d754 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/app.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/app.py
+@@ -274,9 +274,11 @@ class DeepSeekV41App(App):
+                 }
+             content_k = (res.get("content") or "").strip()
+             finish_k = res.get("finish") or ""
++            stats_k = res.get("stats") or {}
++            ans_loop_cut_k = bool(stats_k.get("answer_loop_cut"))
+             key_k, syn_ok = iq_boost.extract_answer_and_syntax(content_k)
+-            if content_k and syn_ok and finish_k == "stop":
+-                dc_k = (res.get("stats") or {}).get("deepconf") or {}
++            if content_k and syn_ok and finish_k == "stop" and not ans_loop_cut_k:
++                dc_k = stats_k.get("deepconf") or {}
+                 with lock:
+                     done_valid.append({
+                         "index": k,
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+index 19b386b..aafb4df 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+@@ -72,23 +72,37 @@ _BRACKET_THINK_CUES = (
+     SOFT_LAND_WARN_TEXT.lstrip("\n"),
+     LOOP_PIVOT_TEXT.lstrip("\n"),
+ )
++_NL_BRACKET_THINK_CUES = tuple("\n" + c for c in _BRACKET_THINK_CUES)
++
++_LITERAL_ELEM_RE = re.compile(
++    r"^(?:[xXbBoOfFdDuUlL]|0?[xXbBoO][0-9a-fA-F_]+|[0-9]+[a-fA-F0-9_]*|[a-fA-F]{2}"
++    r"|[uUiIfF](?:8|16|32|64|128)|[uU]?[lL]{1,2}"
++    r"|[\s,\[\(\{]*(?:None|null|true|false|True|False|NaN|nan)[\s,;\:\]\)\}]*)$"
++)
+ 
+ 
+ def visible_reasoning_without_cues(reasoning: str, finished: bool = True) -> str:
+     """Strip engine-injected Stage-1 / Loop-Pivot bracketed directives from user-visible ``reasoning_content`` while
+-    preserving strict prefix monotonicity across streaming SSE chunks (holding back any partial trailing prefix while
+-    ``not finished``)."""
++    preserving strict prefix monotonicity across streaming SSE chunks (line-anchored on ``\\n[`` or start-of-string)."""
+     if not reasoning or "[" not in reasoning:
+         return reasoning
+     out = reasoning
+-    for cue in _BRACKET_THINK_CUES:
+-        if cue in out:
+-            out = out.replace(cue, "")
+-    if not finished and "[" in out:
+-        idx = out.rfind("[")
+-        tail = out[idx:]
+-        if any(cue.startswith(tail) for cue in _BRACKET_THINK_CUES):
+-            out = out[:idx]
++    changed = True
++    while changed:
++        changed = False
++        for nl_cue in _NL_BRACKET_THINK_CUES:
++            if nl_cue in out:
++                out = out.replace(nl_cue, "\n")
++                changed = True
++        for cue in _BRACKET_THINK_CUES:
++            if out.startswith(cue):
++                out = out[len(cue):]
++                changed = True
++    if not finished:
++        line_start = out.rfind("\n") + 1
++        last_line = out[line_start:]
++        if last_line and any(cue.startswith(last_line) for cue in _BRACKET_THINK_CUES):
++            out = out[:line_start]
+     return out
+ 
+ 
+@@ -502,6 +516,8 @@ def resolve_request_iq(body: dict[str, Any], iq_cfg: IQConfig, default_temp: flo
+     else:
+         raw_req_temp = body.get("temperature")
+         if raw_req_temp is not None:
++            if isinstance(raw_req_temp, bool):
++                raise ValueError("temperature must be a number, got bool")
+             rt = float(raw_req_temp)
+             ans_temp = None if (math.isfinite(rt) and abs(rt - float(default_temp)) > 1e-6) else iq_cfg.answer_temp
+         else:
+@@ -583,7 +599,7 @@ def _cached_token_sets(
+                 nl_end.add(tid)
+             elif s.endswith((". ", "? ", "! ", "。\n", "। ")):
+                 boundary.add(tid)
+-            if not any(ch.isalpha() for ch in s):
++            if not any(ch.isalpha() for ch in s) or _LITERAL_ELEM_RE.match(s) is not None:
+                 non_alpha.add(tid)
+     return frozenset(boundary), frozenset(nl_end), frozenset(non_alpha)
+ 
+@@ -1882,13 +1898,17 @@ def select_deepconf_winner(candidates: Sequence[dict[str, Any]]) -> tuple[int, d
+         res = item["result"]
+         content = (res.get("content") or "").strip()
+         finish = res.get("finish") or ""
+-        dc = (res.get("stats") or {}).get("deepconf") or {}
++        stats_d = res.get("stats") or {}
++        dc = stats_d.get("deepconf") or {}
++        ans_loop_cut = bool(stats_d.get("answer_loop_cut"))
+         score = float(dc.get("deepconf_score", -5.0))
+         key, syntax_ok = extract_answer_and_syntax(content)
+-        valid = bool(content) and syntax_ok and finish != "pruned"
+-        # Strongly prefer stop over length cap-hit even if SoftLand wrote partial text
++        valid = bool(content) and syntax_ok and finish != "pruned" and not ans_loop_cut
++        # Strongly prefer clean stop over length cap-hit or AnswerLoopGuard-cut degenerate replies
+         if finish == "length":
+             score -= 0.75
++        if ans_loop_cut:
++            score -= 1.50
+         weight = math.exp(max(-6.0, min(0.0, score)))
+         scored.append({
+             "index": idx,
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/multi.py b/src/tensorfold/families/deepseek_v41/cuda/multi.py
+index bc2e6b0..02eecbe 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/multi.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/multi.py
+@@ -2926,6 +2926,7 @@ class MultiDecoder:
+         lane.fill = PromptFill(e, lane.prompt, lane.sampling, resume=lane.resume, keep_at=keep_at,
+                                keep=keep if keep_at is not None else None, space=space, marks=marks,
+                                mark=mark, images=lane.images, fold=self.keep_fold,
++                               in_multi=True, iq=getattr(self, "iq", None),
+                                **({"iq_lane": iq_l} if iq_l is not None else {}))
+         lane.fill.begin()
+ 
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/prefill.py b/src/tensorfold/families/deepseek_v41/cuda/prefill.py
+index 0a12e6d..a2cfb6e 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/prefill.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/prefill.py
+@@ -156,7 +156,7 @@ class PromptFill:
+                  space: torch.Tensor | None = None, *, spans: list[tuple[int, int]] | None = None,
+                  marks: Sequence[tuple[int, torch.Tensor | None]] = (),
+                  mark: Callable[[int, Snapshot], object] | None = None, images=None, fold: bool = False,
+-                 iq_lane=None) -> None:
++                 iq_lane=None, in_multi: bool = False, iq=None) -> None:
+         if not prompt:
+             raise ValueError("prefill requires at least one token")
+         st = e.st
+@@ -190,6 +190,8 @@ class PromptFill:
+         self.rows: _Rows | None = None
+         self.images = images
+         self.iq_lane = iq_lane
++        self.in_multi = bool(in_multi)
++        self.iq = iq
+         self.had_think, self.think_open = iq_boost.think_state_from_prompt(
+             prompt, getattr(getattr(e, "w", None), "cfg", None))
+         # the keep point folds into the prompt's last chunk (unplanned steps only, the usual keep point len - 1)
+@@ -350,8 +352,8 @@ class PromptFill:
+             self.keep(self.kept)
+         if constraint is not None:
+             constraint.mask(self.logits, constraint.window([0], [-1]), self.e.w.vocab_offset)
+-        if getattr(self.e, "concurrent", False):
+-            iq = iq_boost.IQConfig.from_env()
++        if self.in_multi or self.iq_lane is not None:
++            iq = self.iq if self.iq is not None else iq_boost.IQConfig.from_env()
+             ans_t, ns_think, ns_ans = iq_boost.effective_lane_iq(iq, self.iq_lane)
+             eff_smp = iq_boost.row_sampling(self.sampling, self.had_think, self.think_open, ans_t)
+             ns = iq_boost.row_nsigma(self.had_think, self.think_open, ns_think, ns_ans, eff_smp)
+diff --git a/tests/test_deepseek_v41_iq_boost.py b/tests/test_deepseek_v41_iq_boost.py
+index c82c5d4..6303281 100644
+--- a/tests/test_deepseek_v41_iq_boost.py
++++ b/tests/test_deepseek_v41_iq_boost.py
+@@ -679,6 +679,13 @@ def test_adversarial_hardening_terminal_gate_validation_cues_and_tables(monkeypa
+         na_ids = iq_boost.non_alpha_ids_for_tokenizer(tok)
+         samples = [
+             "static const int LUT[300] = {\n" + ", ".join(["0"] * 300) + "\n};\n",
++            "uint8_t HEX_LUT[256] = {" + ", ".join(["0x00"] * 256) + "};\n",
++            "uint8_t FF_LUT[256] = {" + ", ".join(["0xFF"] * 256) + "};\n",
++            "float ZERO_F[256] = {" + ", ".join(["0.0f"] * 256) + "};\n",
++            "NONE_TBL = [" + ", ".join(["None"] * 256) + "]\n",
++            "NULL_JSON = [" + ", ".join(["null"] * 256) + "]\n",
++            "const U8_LUT: [u8; 256] = [" + ", ".join(["0u8"] * 256) + "];\n",
++            "BOOL_TBL = [" + ", ".join(["False"] * 256) + "]\n",
+             "+------------" * 16 + "+\n" + ("|   box      " * 16 + "|\n") * 6 + "+------------" * 16 + "+\n",
+             "| " + " | ".join(f"c{i}" for i in range(120)) + " |\n| " + " | ".join(["---"] * 120) + " |\n",
+             "[\n" + ",\n".join(
+@@ -712,6 +719,66 @@ def test_adversarial_hardening_terminal_gate_validation_cues_and_tables(monkeypa
+                 close=[think_end], think_end=think_end, ends=(1,), boundary_ids=b_ids, nl_ids=nl_ids, non_alpha_ids=na_ids
+             )
+             assert gt.cut(ids) is None
++        # Real prose / code statement loops must still trigger
++        for loop_txt in ("Wait, let me check this again.\n" * 60, "a = b\n" * 100, "f(x)\n" * 100):
++            l_ids = tok.encode(loop_txt, add_special_tokens=False).ids
++            ga_l = iq_boost.AnswerLoopGuard(
++                think_end=think_end, eos_id=1, ends=(1,), boundary_ids=b_ids, non_alpha_ids=na_ids, already_in_answer=True
++            )
++            assert ga_l.cut(l_ids) is not None
++
++
++def test_round2_adversarial_monotonicity_deepconf_and_boolean_temp():
++    """Round-2 adversarial regression checks:
++    1. Exact char-by-char prefix monotonicity of visible_reasoning_without_cues on '[[', '[Thinking [Loop', etc.
++    2. Boolean temperature=True rejection in resolve_request_iq.
++    3. AnswerLoopGuard-cut track de-prioritization in select_deepconf_winner.
++    """
++    adversarial_streams = [
++        "[[",
++        "[" + iq_boost.SOFT_LAND_WARN_TEXT + "After.",
++        "Step 1 [[" + iq_boost.SOFT_LAND_WARN_TEXT + "Done [x]",
++        "[Thinking " + iq_boost.LOOP_PIVOT_TEXT + "Summary [",
++        "Line 1\n[Thinking [Loop" + iq_boost.SOFT_LAND_WARN_TEXT + "Line 2\n[",
++    ]
++    for full in adversarial_streams:
++        prev = ""
++        for k in range(len(full) + 1):
++            cur = iq_boost.visible_reasoning_without_cues(full[:k], finished=False)
++            assert cur.startswith(prev), f"Non-monotonic at k={k} in {full!r}: {prev!r} -> {cur!r}"
++            prev = cur
++        fin = iq_boost.visible_reasoning_without_cues(full, finished=True)
++        assert fin.startswith(prev), f"Final non-monotonic in {full!r}: {prev!r} -> {fin!r}"
++        assert "[Thinking budget nearly reached" not in fin
++        assert "[Loop detected" not in fin
++
++    cfg = iq_boost.IQConfig(answer_temp=0.10)
++    with pytest.raises(ValueError):
++        iq_boost.resolve_request_iq({"temperature": True}, cfg)
++
++    cands = [
++        {
++            "index": 0,
++            "result": {
++                "content": "Final answer: \\boxed{99}",
++                "finish": "stop",
++                "completion_tokens": 600,
++                "stats": {"answer_loop_cut": 4, "deepconf": {"deepconf_score": -0.01}},
++            },
++        },
++        {
++            "index": 1,
++            "result": {
++                "content": "Final answer: \\boxed{42}",
++                "finish": "stop",
++                "completion_tokens": 450,
++                "stats": {"deepconf": {"deepconf_score": -0.25}},
++            },
++        },
++    ]
++    win_idx, meta = iq_boost.select_deepconf_winner(cands)
++    assert win_idx == 1 and meta["valid_tracks"] == 1
++
+ 
+ 
+ 
+-- 
+2.43.0
+

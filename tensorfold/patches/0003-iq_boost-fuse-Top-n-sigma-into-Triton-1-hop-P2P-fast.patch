@@ -1,7 +1,7 @@
 From 5374a7d1891434aefa49dcad9520d772956b5529 Mon Sep 17 00:00:00 2001
-From: NA-DEGEN-GIRL <noreply@users.noreply.github.com>
+From: Claude <noreply@anthropic.com>
 Date: Fri, 4 Dec 2026 15:45:00 +0900
-Subject: [PATCH 3/3] iq_boost: fuse Top-n*sigma into Triton + 1-hop P2P
+Subject: [PATCH 3/7] iq_boost: fuse Top-n*sigma into Triton + 1-hop P2P
  fast_gather and guard caller answer_temp ceiling
 
 ---

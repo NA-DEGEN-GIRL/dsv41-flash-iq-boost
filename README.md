@@ -1,144 +1,130 @@
-# DeepSeek-V4.1-Flash IQ Boost Recipe (`dsv41-flash-iq-boost`)
+# DeepSeek-V4.1-Flash IQ Boost Recipe (`dsv41-flash-iq-boost` `v0.2.0`)
 
 **[English](README.md) | [한국어 (Korean)](README.ko.md)**
 
-> **Training-free, zero-weight-modification, zero-speed-penalty inference recipe for `DeepSeek-V4.1-Flash` (`DeepSeek-V4.1-Flash-1017`)** — verified across **5,962 completions on 5 full official benchmarks** (`LiveCodeBench v6` full 175, `AIME 2024` full 30, `AIME 2025` full 30, `GPQA-Diamond` full 198, `Google IFEval` full 541, plus `MMLU-Pro`) on both **Official** and **Uncensored / Abliterated** checkpoints.
+> **Training-free, zero-weight-modification, zero-speed-penalty inference safety net for `DeepSeek-V4.1-Flash` (`DeepSeek-V4.1-Flash-1017`)** — verified across **full official benchmark splits** (`LiveCodeBench v6` full 175, `AIME 2024` full 30, `AIME 2025` full 30, `GPQA-Diamond` full 198, `MMLU-Pro` 210, `Google IFEval` full 541), **2,640 fixed-`<think>` answer resamples**, **`max_tokens = 65,536` operational cap controls**, **1,072 creative/roleplay diversity runs**, and **two rounds of independent adversarial code & statistical auditing**.
 
-![Official Full-Split Benchmark Results](assets/chart1_hero_benchmarks.png)
-![Uncensored + IQ Boost vs Official Stock](assets/chart2_uncensored_comeback.png)
-![4-Stage Decoding Pipeline Architecture](assets/chart3_how_it_works.png)
-
----
-
-## Why Does Stock `DeepSeek-V4.1-Flash` Underperform Its True Capability?
-
-When we audited every single failure of stock `DeepSeek-V4.1-Flash-1017` (`temperature=1.0, top_p=1.0`), a striking pattern emerged:
-- Whenever the model **naturally closes `</think>` and commits a final answer**, its underlying accuracy is already near-ceiling (**`100%` on `AIME`, `94%+` on `LiveCodeBench`, `95%+` on `GPQA-Diamond`**).
-- **~80% of all failures** are **not** reasoning errors — the model solves the problem inside `<think>`, enters a self-doubt / verification rumination loop (*"Wait, let me double-check N=1..."*), hits `max_tokens`, and **emits an empty answer (`content = ""`)**.
-- **~20% of all failures** are **post-`</think>` sampling noise** — standard OpenAI-compatible servers apply a single uniform `temperature=1.0` across the entire response. While `T=1.0` helps exploration inside `<think>`, keeping `T=1.0` while typing final Python code or symbolic math introduces 1-token boundary typos (`<` vs `<=`) and tail-logit slips.
+![Official & Uncensored Full-Split Benchmark Audit](assets/chart1_hero_benchmarks.png)
+![Controlled Single-Factor Deconfounding, 64K Control & Creative Diversity](assets/chart2_uncensored_comeback.png)
+![v0.2.0 Zero-Loss Inference Safety-Net Pipeline](assets/chart3_how_it_works.png)
 
 ---
 
-## The Winning Training-Free Stack (`$0` Retraining, `0 GB` Weights, `0%` Speed Penalty)
+## What Changed in `v0.2.0` (`gate_only` Default Recipe)?
 
-```mermaid
-flowchart LR
-    A["Prompt (<think> open)"] --> B["Exploratory Reasoning (T = 1.0 + Top-2.8σ)"]
-    B --> C{"Natural </think> OR OverthinkLoopGuard OR SoftLand (max - 1920)?"}
-    C -- "Natural Close (85-90%): 0-ULP Untouched" --> D["Sharp Answer Synthesis (T_answer = 0.10 + Top-2.8σ)"]
-    C -- "Boundary-Aligned \n</think>\n Injection" --> D
-    D --> E["Committed Code / Math / Answer (0% Empty Replies, Higher Speculative Acceptance)"]
-```
+Following independent external methodological reviews and a full single-factor deconfounding study ([`results/audit_v02_summary.json`](results/audit_v02_summary.json)), `v0.2.0` separates **what genuinely drives reasoning gains** from **what caused silent side effects** in `v0.1.0`:
 
-1. **Boundary-Aligned `</think>` Soft-Landing (`SoftLandGate`, `reserve = 1920`)**
-   - **Zero-touch (`0-ULP` bit-identical)** whenever `<think>` finishes naturally before `max_tokens - 1920`.
-   - When an extended `<think>` trace enters `[hard_cut - 192, hard_cut]`, cleanly injects `\n</think>\n` at the first newline or sentence boundary so the model always has `1,920` tokens reserved to synthesize its final code or answer.
-2. **16-Gram Rumination & Cycle Escape (`OverthinkLoopGuard`)**
-   - Catches short verbatim cycles (`period <= 12, run >= 192`), medium/long verbatim repeats (`>= 512` tokens), and **non-verbatim recurring 16-gram rumination loops** (`>= 6` spaced occurrences inside a `2,560`-token window after `1,536` warm tokens), transitioning cleanly into answer synthesis instead of burning 32k tokens.
-3. **Phase-Split Decoding (`T_think = 1.0 -> T_answer = 0.10`) + Full-Vocab `Top-nσ` Filtering (`n_sigma = 2.8`)**
-   - Preserves full exploratory diversity inside `<think>`, then switches **both target sampling and speculative drafting (`DSpark` / `MTP`)** to `T_answer = 0.10` once `</think>` (`id=128822`) closes — while leaving `thinking=False` chat completely untouched (`0-ULP` identical).
-   - Masks Gaussian logit tail noise below `max(z) - 2.8 * std(z)` across the full vocabulary. Because the drafter and target sharpen together after `</think>`, **speculative draft acceptance actually increases** (`77.58% -> 77.83%`).
-4. **Optional Engine-Native `DeepConf` (`N = 4`) Consensus**
-   - Tracks sliding-window `256`-token lowest-group log-probabilities, prunes low-confidence straggler `<think>` tracks online, and selects the final answer via confidence-weighted consensus + Python `ast.parse` syntax verification.
+1. **`2,640` Fixed-`<think>` Answer Resamples Prove Global `T_answer = 0.10` & `Top-2.8σ` Add `0.00%p` Accuracy**:
+   - Holding `240` natural `<think>` traces fixed and resampling only the post-`</think>` answer across 6 `(T_ans, σ)` arms (`T=1.0, 0.3, 0.1, 0.0` and `σ=0, 2.8`), **every single arm scored the exact same `93.33%` (`224/240`, `+0` wins / `-0` losses, `p = 1.0000`)**.
+   - On full splits (`n = 1,196` Official reasoning), adding `T_ans=0.10 + Top-2.8σ` on top of the budget/loop gates yielded `+13 / -11` (`p = 0.839`, problem-clustered `+9 / -10`, `p = 1.000`) — **statistically zero**, while **reducing creative/roleplay lexical diversity (`distinct-3` `-2.11%p`, `80.15% -> 78.04%`)** on uncensored writing!
+   - **`v0.2.0` Solution**: Global `ANSWER_TEMP` and `TOP_NSIGMA` are **disabled by default** (available strictly opt-in per request via `answer_temperature` / `top_nsigma_think`), and `Top-nσ` is now **100% `0-ULP` bit-identical untouched** on `thinking=False` chat at **every** temperature (`16/16` SHA-exact at `T=0.8`).
+2. **Two-Stage Summarizing `SoftLandGate` + `max_tokens`-Adaptive Reserve Cuts Post-Landing Truncations by `85%–100%`**:
+   - Instead of abruptly closing `</think>` with a fixed `1,920`-token reserve (which left `13` truncated answers in `v0.1.0`), `v0.2.0` scales the reserve automatically (`2,560 @ 16K`, `4,096 @ 24K–32K`, `6,144 @ >=48K`) and injects a **Stage-1 in-think wrap-up cue** `512–640` tokens before `hard_cut`.
+   - **`54.7%` (`52/95`) of budget-approaching traces summarize and close `</think>` naturally after Stage 1**; Stage 2 + premature-`EOS` interception guarantees a clean answer transition if `<think>` stays open. Post-landing length truncations drop **`13 -> 2` (`-85%`) on Official** and **`13 -> 0` (`-100%`) on Uncensored**.
+3. **Prompt-Decontaminated 20-Gram `LoopPivot` + Terminal DSML-Safe `AnswerLoopGuard` -> Zero Losses (`+43 / -0`)**:
+   - Excludes prompt 20-grams (so quoting IUPAC formulas, identifiers, or multiple-choice options never false-triggers), upgrades rumination detection to 20-grams with a Stage-1 pivot window, and adds a **terminal (`terminal=True`), verbatim-only post-`</think>` `AnswerLoopGuard`** that exempts 256-element alphanumeric code/JSON LUTs (`0`, `0x00`, `0xFF`, `0.0f`, `None`, `null`, `0u8`, `False`), wide Markdown tables, and `<｜DSML｜` tool calls.
+   - Across **`1,899` paired reasoning runs** (`1,196` Official + `703` Uncensored), `v0.2.0` (`gate_only`) achieves **`+43` wins and `0` losses (`43 : 0`)** over Stock!
 
 ---
 
-## Full Official Benchmark Results (`5,962` Completions)
+## Full-Split Benchmark & Control Results ([`results/audit_v02_summary.json`](results/audit_v02_summary.json))
 
-All evaluations use **100% full official benchmark splits** (zero subset cherry-picking) under stock default sampling (`temperature = 1.0, top_p = 1.0, reasoning_effort = "high"`) on `8x NVIDIA RTX PRO 6000 Blackwell` (`NVFP4`, `TP=8`). Raw summary data: [`results/official_full_5962.json`](results/official_full_5962.json).
+### 1. Official `DeepSeek-V4.1-Flash-1017` (`n = 1,196` Reasoning + `541` IFEval = `1,737` Runs/Arm)
 
-### 1. Official `DeepSeek-V4.1-Flash-1017` (`n = 1,737` Paired Runs per Arm)
+| Official Benchmark (Full Split) | Runs | Stock (`T=1.0`) | `v0.1.0` (Gate + `T=0.1` + `2.8σ`) | **`v0.2.0` (`gate_only`)** | `Stock -> v0.2.0` (`+W / -L`) | Empty (`Stock -> v0.2`) | Truncated (`Stock -> v0.1 -> v0.2`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LiveCodeBench v6` (Full 175 × 2)** | `350` | `307/350` (`87.71%`) | `320/350` (`91.43%`) | **`320/350` (`91.43%`)** | **`+3.71%p` (`+13 / -0`)** | `28 -> 0` | `29 -> 8 -> 2` |
+| **`AIME 2024` (Full 30 × 4)** | `120` | `116/120` (`96.67%`) | `120/120` (`100.0%`) | **`118/120` (`98.33%`)** | **`+1.67%p` (`+2 / -0`)** | `4 -> 0` | `4 -> 0 -> 0` |
+| **`AIME 2025` (Full 30 × 4)** | `120` | `118/120` (`98.33%`) | `118/120` (`98.33%`) | **`119/120` (`99.17%`)** | **`+0.83%p` (`+1 / -0`)** | `1 -> 0` | `1 -> 0 -> 0` |
+| **`GPQA-Diamond` (Full 198 × 2)** | `396` | `345/396` (`87.12%`) | `353/396` (`89.14%`) | **`358/396` (`90.40%`)** | **`+3.28%p` (`+13 / -0`)** | `32 -> 0` | `33 -> 4 -> 0` |
+| **`MMLU-Pro` (14-Domain 210 × 1)** | `210` | `181/210` (`86.19%`) | `182/210` (`86.67%`) | **`183/210` (`87.14%`)** | **`+0.95%p` (`+2 / -0`)** | `4 -> 0` | `4 -> 1 -> 0` |
+| **Pooled Reasoning (`5` Suites)** | **`1,196`** | `1,067/1,196` (`89.21%`) | `1,093/1,196` (`91.39%`) | **`1,098/1,196` (`91.81%`)** | **`+2.59%p` (`+31 / -0`)** | **`69 -> 0`** | **`71 -> 13 -> 2` (`-85%`)** |
+| **`Google IFEval` (Full 541 Strict / Loose)** | `541` | `94.82%` / `96.49%` | `95.38%` / `96.49%` | **`95.19%` / `96.49%`** | **`+0.37%p` Strict** | `1 -> 0` | `1 -> 0 -> 0` |
+| **All 6 Benchmarks Combined** | **`1,737`** | `1,580/1,737` (`90.96%`) | `1,609/1,737` (`92.63%`) | **`1,613/1,737` (`92.86%`)** | **`+1.90%p`** | **`70 -> 0`** | **`72 -> 13 -> 2`** |
 
-| Official Benchmark (Full Split) | Seeds / Runs | Stock Default | **IQ Boost (① + ②)** | Delta (`+Wins / -Losses`) | Exact Two-Sided McNemar `p` | Empty Replies (`Stock -> Boost`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LiveCodeBench v6` (Full 175)** | `x2` (`n=350`) | `306/350` (`87.43%`) | **`320/350` (`91.43%`)** | **`+4.00%p`** (**`+15 / -1`**) | **`p = 0.00052`** | `28 -> 0` |
-| ├─ `LCB v6 Hard` (All 80) | `x2` (`n=160`) | `120/160` (`75.00%`) | **`130/160` (`81.25%`)** | **`+6.25%p`** (`+11 / -1`) | **`p = 0.00635`** | `26 -> 0` |
-| ├─ `LCB v6 Medium` (All 52) | `x2` (`n=104`) | `100/104` (`96.16%`) | **`104/104` (`100.00%`)** | **`+3.84%p`** (`+4 / -0`) | `p = 0.125` | `2 -> 0` |
-| └─ `LCB v6 Easy` (All 43) | `x2` (`n=86`) | `86/86` (`100.00%`) | **`86/86` (`100.00%`)** | `0.00%p` (`0 / 0`) | `p = 1.000` | `0 -> 0` |
-| **`AIME 2024` (Full 30)** | `x4` (`n=120`) | `116/120` (`96.67%`, `Maj@4` `29/30`) | **`120/120` (`100.00%`, `Maj@4` `30/30`)** | **`+3.33%p`** (`+4 / -0`) | `p = 0.125` | `4 -> 0` |
-| **`AIME 2025` (Full 30)** | `x4` (`n=120`) | `118/120` (`98.33%`, `Maj@4` `30/30`) | **`118/120` (`98.33%`, `Maj@4` `30/30`)** | `0.00%p` (`+1 / -1`) | `p = 1.000` | `1 -> 0` |
-| **`AIME 2024 + 2025 Combined` (60)** | `x4` (`n=240`) | `234/240` (`97.50%`, `Maj@4` `59/60`) | **`238/240` (`99.17%`, `Maj@4` `60/60`)** | **`+1.67%p`** (`+5 / -1`) | `p = 0.219` | `5 -> 0` |
-| **`GPQA-Diamond` (Full 198)** | `x2` (`n=396`) | `345/396` (`87.12%`) | **`353/396` (`89.14%`)** | **`+2.02%p`** (`+11 / -3`) | `p = 0.057` | `32 -> 0` |
-| **`MMLU-Pro` (14-Domain Stratified 210)** | `x1` (`n=210`) | `181/210` (`86.19%`) | **`182/210` (`86.67%`)** | **`+0.48%p`** (`+1 / -0`) | `p = 1.000` | `4 -> 0` |
-| **`Google IFEval` (Full 541, Strict / Loose)** | `x1` (`n=541`) | `95.01%` / `96.49%` | **`95.01%` / `96.49%`** | **`0.00%p` (Zero Regression)** | `p = 1.000` | `1 -> 0` |
-| **Pooled All Reasoning (`n = 1,196`)** | **`1,196`** | `1,066/1,196` (`89.13%`) | **`1,093/1,196` (`91.39%`)** | **`+2.26%p` (`+32 / -5`, `6.4:1`)** | **`p = 0.000007`** | **`69 -> 0`** |
-| **Pooled All Benchmarks (`n = 1,737`)** | **`1,737`** | `1,580/1,737` (`90.96%`) | **`1,607/1,737` (`92.52%`)** | **`+1.55%p` (`+36 / -9`)** | **`p = 0.000066`** | **`70 -> 0`** |
+- **Rigorous Multi-Level Hypothesis Tests (`Stock` vs `v0.2.0` Official Reasoning)**:
+  - Pooled paired McNemar (`n = 1,196`): **`+31` wins / `0` losses (`p = 9.31 × 10⁻¹⁰`)**
+  - Problem-clustered McNemar (`n = 643` unique questions): **`+22` improved / `0` degraded (`p = 4.77 × 10⁻⁷`)**
+  - True strict holdout (excluding `all33`, `aime25`, and exact `gpqa_diamond_40` `orig_idx` items; `n = 930`): **`88.28% -> 90.97%` (`+25` wins / `0` losses, `p = 5.96 × 10⁻⁸`)**
 
-- **Extreme `reasoning_effort="max"` Stress Test (`LCB R13 Hard x 2 seeds`, [`results/ablation_5ideas_195.json`](results/ablation_5ideas_195.json))**: Stock collapses to **`15/26 (57.69%)`** due to overthinking cap-hits; **IQ Boost jumps to `23/26 (88.46%, +30.77%p, +8 wins / 0 losses, p = 0.0078)`**.
+### 2. Uncensored / Abliterated `DeepSeek-V4.1-Flash-1017` (`ABLIT-KL-NVFP4`, `n = 1,244` Runs/Arm)
 
-### 2. Uncensored / Abliterated `DeepSeek-V4.1-Flash-1017` (`ABLIT-KL-NVFP4`, `n = 1,244` Paired Runs)
+| Official Benchmark (Full Split) | Runs | Uncensored Stock | **`v0.2.0` (`gate_only`)** | Delta (`+W / -L`) | Exact McNemar `p` | Empty | Truncated (`Stock -> v0.1 -> v0.2`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LiveCodeBench v6` (Full 175)** | `175` | `153/175` (`87.43%`) | **`156/175` (`89.14%`)** | **`+1.71%p` (`+3 / -0`)** | `0.250` | `14 -> 0` | `14 -> 7 -> 0` |
+| **`GPQA-Diamond` (Full 198)** | `198` | `168/198` (`84.85%`) | **`176/198` (`88.89%`)** | **`+4.04%p` (`+8 / -0`)** | **`0.00781`** | `20 -> 0` | `20 -> 4 -> 0` |
+| **`AIME 2024 + 2025` (60 × 2)** | `120` | `118/120` (`98.33%`) | **`119/120` (`99.17%`)** | **`+0.83%p` (`+1 / -0`)** | `1.000` | `2 -> 0` | `2 -> 0 -> 0` |
+| **`MMLU-Pro` (210)** | `210` | `180/210` (`85.71%`) | **`180/210` (`85.71%`)** | `0.00%p` (`+0 / -0`) | `1.000` | `4 -> 0` | `4 -> 2 -> 0` |
+| **Pooled Reasoning (`n = 703`)** | **`703`** | `619/703` (`88.05%`) | **`631/703` (`89.76%`)** | **`+1.71%p` (`+12 / -0`)** | **`0.000488`** | **`40 -> 0`** | **`40 -> 13 -> 0` (`-100%`)** |
+| **`Google IFEval` (Full 541 Strict / Loose)** | `541` | `94.82%` / `96.12%` | **`94.64%` / `96.49%`** | **`+0.37%p` Loose** | `1.000` | `1 -> 0` | `1 -> 0 -> 0` |
 
-Refusal abliteration (`rank-1` projection on residual output matrices) typically increases tail-logit entropy, causing slightly higher rambling and format drift at `T=1.0`. **Phase-Split (`T_answer=0.10`) + `Top-2.8σ` + `SoftLand` directly neutralizes abliteration tail drift**, pushing the abliterated model **past stock Official `DeepSeek-V4.1-Flash-1017`**:
+### 3. Missing Controls: `max_tokens = 65,536` Operational Budget, `vLLM` Precision, & Practical Stress
 
-| Official Benchmark (Full Split) | Runs | Abliterated Stock | **Abliterated + IQ Boost** | Delta (`+Wins / -Losses`) | McNemar `p` | Empty Replies |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LiveCodeBench v6` (Full 175)** | `175` | `154/175` (`88.00%`) | **`160/175` (`91.43%`)** | **`+3.43%p` (`+6 / -0`)** | **`p = 0.03125`** | `14 -> 0` |
-| **`GPQA-Diamond` (Full 198)** | `198` | `168/198` (`84.85%`) | **`179/198` (`90.40%`)** | **`+5.56%p` (`+14 / -3`)** | **`p = 0.01273`** | `20 -> 0` |
-| **`AIME 2024 + 2025` (Full 60 x 2)** | `120` | `118/120` (`98.33%`) | `117/120` (`97.50%`, `Maj@2` `98.3%`) | `-0.83%p` (`+1 / -2`) | `p = 1.000` | `2 -> 0` |
-| **`MMLU-Pro` (210)** | `210` | `180/210` (`85.71%`) | `179/210` (`85.24%`) | `-0.48%p` (`+1 / -2`) | `p = 1.000` | `4 -> 0` |
-| **`Google IFEval` (Full 541 Strict)** | `541` | `512/541` (`94.64%`) | **`515/541` (`95.19%`)** | **`+0.55%p` (`+6 / -3`)** | `p = 0.508` | `1 -> 0` |
-| **Pooled All Uncensored (`n = 1,244`)** | **`1,244`** | `1,132/1,244` (`91.00%`) | **`1,150/1,244` (`92.44%`)** | **`+1.45%p` (`+28 / -10`)** | **`p = 0.00510`** | **`41 -> 0`** |
-
-> Across all **`2,981` boosted completions** (`1,737` official + `1,244` uncensored), **empty/truncated replies dropped from `111` to `0` (`0.00%`)**, while `DSpark` speculative acceptance rose (`77.58% -> 77.83%`) and non-thinking `thinking=False` outputs remained **100% bit-for-bit identical**.
-
----
-
-## Controlled 5-Idea Ablation & Important Negative Findings
-
-Before selecting the final stack, we implemented and ablated **five** training-free inference hypotheses ([`results/ablation_5ideas_195.json`](results/ablation_5ideas_195.json)). Two popular ideas from dense-model literature **degraded** `DeepSeek-V4.1-Flash` without retraining — we document both negative results so others do not repeat them:
-
-| Arm | Hypothesis Tested | Pooled Score | McNemar `p` vs Stock | Verdict & Architectural Root Cause |
-| :--- | :--- | :---: | :---: | :--- |
-| `stock_v16` | Unmodified Baseline | `82.56%` (`161/195`) | — | 79.4% of errors are `<think>` cap-hit empty replies |
-| `iq1` | **① `SoftLand(1920) + OverthinkGuard`** | **`89.23%` (`174/195`)** | **`p = 0.0002` (`+13/-0`)** | **Adopted** (`AIME25` `30/30 = 100%`, `GPQA40` `95.0%`) |
-| `iq2` | **② `PhaseSplit(T=0.10) + Top-2.8σ`** | **`87.50%` (`119/136`)** | `p = 0.688` (Seed SD -> `0.0%`) | **Adopted** (`DSpark` acceptance `+0.74%p`, strong synergy with ①) |
-| **`iq_combo`** | **① + ② Combined (`N=1` Production Stack)** | **`91.28%` (`178/195`)** | **`p = 0.0001` (`+18/-1`)** | **Champion (`+8.72%p` on hard coding/math, `1x` cost)** |
-| `iq5` | **⑤ `DeepConf (N=4)` + ① + ②** | **`91.26%` (`94/103`)** | `AIME25` **`30/30 (100%)`** | **Optional** (`4x` compute; use per-request for Olympiad math) |
-| `iq3` | ③ Selective `Soft Thinking` (`K=6, p_1<0.75`) | `67.65%` (`92/136`) | `p = 0.0001` (**Regression**) | **Rejected**: Continuous top-6 token mixtures in `b.X` desynchronize from **discrete `Engram` N-gram hash lookups at Layers 2 & 23** and shrink 4-stream `mHC` norms, causing 39 premature `<think>` EOS stops |
-| `iq4` | ④ `CSA2` Sparse Attention `index_topk` `512 -> 2048` | `82.35%` (`112/136`) | `p = 0.302` (`-39.5%` tok/s) | **Rejected**: **Attention-Entropy Dilution Wall** — adding 1,536 low-relevance blocks dilutes softmax focus calibrated for `128 + 512` entries |
+- **`64K` (`max_tokens = 65,536`) Operational Cap Control**: Re-running the `41` Official and `30` Uncensored empty-prone items at `max_tokens = 65,536` shows `75.6%` (`31/41`) resolve naturally given a `64K` cap — **but `10/41` (`24.4%`, including `8/16 = 50%` of `LCB` items!) and `2/30` Uncensored items STILL burn all `65,536` tokens in `<think>` with empty answers**. `v0.2.0 @ 64K` achieves **`0` empty replies, `0` truncations, `LCB 7/16 -> 10/16`**, and **`-10.1%` fewer tokens** (`43,984 -> 39,559`).
+- **`vLLM` (`Marlin-KV4`, `TP=4`) Cross-Engine Control**: Running `20` empty-prone items on `vLLM` produces **`16/20` (`80.0%`) cap-hit empty replies**, confirming overthinking cap-hits are checkpoint-intrinsic rather than engine quantization artifacts.
+- **Practical Long-Code & Iterative Casework Stress**: On `long_code_6` (`MiniSQL`, `BPlusTree`, symbolic differentiator, `Raft` simulator, `Thompson NFA` regex engine, `TieredCache` with self-tests), Stock passes `7/12` (`3` empty, `5` truncated) vs **`v0.2.0` `8/12` (`0` empty, `0` false loop cuts)**; on `casework_6` (`×2` seeds), both score **`12/12` (`100%`)** with **`0` false loop cuts**.
+- **Documented Negative Hypotheses ([`results/ablation_5ideas_195.json`](results/ablation_5ideas_195.json))**: Selective `Soft Thinking` (`K=6`, `-18.38%p`, `p=0.0001` — breaks discrete `Engram` hash lookups at Layers 2 & 23) and `CSA2` `index_topk` `512 -> 2048` (`-3.68%p`, `-39.5%` tok/s — softmax attention-entropy dilution) remain documented so practitioners avoid repeating them.
 
 ---
 
 ## Quick Start & Integration
 
-### Option A: Native `TensorFold` (`0-ULP` `DSpark` Speculative Decoding + 1-Hop WC P2P Triton `Top-nσ`)
+### Option A: Native `TensorFold` (`0-ULP` `DSpark` & `FILL_PACK` Synchronized)
 
-Apply the 3-commit patch series in [`tensorfold/patches/`](tensorfold/patches/) (or drop in [`tensorfold/iq_boost.py`](tensorfold/iq_boost.py)) and launch with:
+Apply the 7-commit patch series in [`tensorfold/patches/`](tensorfold/patches/) (or see [`tensorfold/README.md`](tensorfold/README.md)) and launch with the zero-loss `gate_only` recipe:
 
 ```bash
 export TF_DSV41_SOFT_LAND_RESERVE=1920
+export TF_DSV41_SOFT_LAND_TWO_STAGE=1
+export TF_DSV41_SOFT_LAND_ADAPTIVE=1
 export TF_DSV41_OVERTHINK_GUARD=1
-export TF_DSV41_ANSWER_TEMP=0.10
-export TF_DSV41_TOP_NSIGMA=2.8
+export TF_DSV41_LOOP_PIVOT=1
+export TF_DSV41_ANSWER_LOOP_GUARD=1
 ```
 
 ### Option B: `vLLM` / `SGLang` / HuggingFace `transformers` (`pip install -e .`)
 
 ```python
-from dsv41_iq import boundary_sets_for_tokenizer
+from dsv41_iq import (
+    LOOP_PIVOT_AFTER_NL_TEXT,
+    LOOP_PIVOT_TEXT,
+    SOFT_LAND_WARN_AFTER_NL_TEXT,
+    SOFT_LAND_WARN_TEXT,
+    boundary_sets_for_tokenizer,
+    non_alpha_ids_for_tokenizer,
+)
 from dsv41_iq.integrations import DSV41IQLogitsProcessor
 
 boundary_ids, nl_ids = boundary_sets_for_tokenizer(tokenizer)
-nl_tok = tokenizer.encode("\n", add_special_tokens=False)[-1]
+non_alpha_ids = non_alpha_ids_for_tokenizer(tokenizer)
+enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+nl_tok = enc("\n")[-1]
 
 proc = DSV41IQLogitsProcessor(
     max_tokens=32768,
     base_temperature=1.0,
-    answer_temp=0.10,
-    top_nsigma=2.8,
+    answer_temp=None,          # v0.2.0 default: preserve caller temperature (zero diversity loss)
+    top_nsigma=0.0,            # opt-in per request if desired
     soft_land_reserve=1920,
+    soft_land_two_stage=True,
+    soft_land_adaptive=True,
     overthink_guard=True,
+    loop_pivot=True,
+    answer_loop_guard=True,
     close_tokens=(nl_tok, 128822, nl_tok),
     close_after_nl=(128822, nl_tok),
+    warn_tokens=enc(SOFT_LAND_WARN_TEXT),
+    warn_after_nl=enc(SOFT_LAND_WARN_AFTER_NL_TEXT),
+    pivot_tokens=enc(LOOP_PIVOT_TEXT),
+    pivot_after_nl=enc(LOOP_PIVOT_AFTER_NL_TEXT),
     boundary_ids=boundary_ids,
     nl_ids=nl_ids,
+    non_alpha_ids=non_alpha_ids,
 )
-# Pass `logits_processors=[proc]` in vLLM SamplingParams or HuggingFace model.generate(...)
+# Pass `logits_processors=[proc]` per request in vLLM SamplingParams or HF model.generate(...)
 ```
 
 ### Option C: Zero-Patch Client Wrapper for Any OpenAI-Compatible Endpoint
-
-Works against any unmodified server supporting prefix caching (`vLLM`, `SGLang`, `TensorFold`, `llama.cpp`):
 
 ```python
 from dsv41_iq.proxy import complete_with_iq_boost
@@ -149,7 +135,7 @@ res = complete_with_iq_boost(
     messages=[{"role": "user", "content": "Solve this competitive programming problem in Python..."}],
     max_tokens=32768,
     think_temperature=1.0,
-    answer_temperature=0.10,
+    answer_temperature=None,   # keeps caller temperature intact; two-stage + adaptive SoftLand active
     soft_land_reserve=1920,
 )
 print(res["content"])

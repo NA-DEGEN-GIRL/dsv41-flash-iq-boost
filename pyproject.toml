@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsv41-iq-boost"
-version = "0.1.0"
-description = "Training-free inference-time intelligence recipe for DeepSeek-V4.1-Flash: boundary-aligned </think> soft-landing, 16-gram overthink loop guard, phase-split decoding, and Top-n*sigma filtering."
+version = "0.2.0"
+description = "Training-free inference-time intelligence recipe for DeepSeek-V4.1-Flash (v0.2): two-stage summarizing </think> soft-landing, adaptive answer reserve, prompt-clean overthink & answer loop guards, and <think>-scoped Top-n*sigma filtering."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"

@@ -1,0 +1,1261 @@
+From 60a9baa6441e0e0501361e9deac0ff27daa87e73 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 11:39:15 +0900
+Subject: [PATCH 6/7] iq_boost(vprod18): adversarial hardening (terminal
+ AnswerLoopGuard, strict IQ validation, LUT/table/DSML safety, literal <think>
+ immunity, clean reasoning stream)
+
+---
+ src/tensorfold/cuda/server.py                 |  16 +-
+ src/tensorfold/engine/call_gate.py            |  15 +-
+ .../families/deepseek_v41/cuda/app.py         |  16 +-
+ .../families/deepseek_v41/cuda/iq_boost.py    | 440 ++++++++++++------
+ .../families/deepseek_v41/cuda/multi.py       |  25 +-
+ .../families/deepseek_v41/cuda/prefill.py     |  14 +-
+ tests/test_deepseek_v41_iq_boost.py           | 162 ++++++-
+ 7 files changed, 516 insertions(+), 172 deletions(-)
+
+diff --git a/src/tensorfold/cuda/server.py b/src/tensorfold/cuda/server.py
+index 658b15c..17388c0 100644
+--- a/src/tensorfold/cuda/server.py
++++ b/src/tensorfold/cuda/server.py
+@@ -514,6 +514,9 @@ class App:
+         return (policy.content(answer, finished=finished) if policy.single
+                 else hide_tool_calls(answer, finished=finished))
+ 
++    def _visible_reasoning(self, reasoning: str, finished: bool) -> str:
++        return reasoning
++
+     def _next_turn(self):
+         """The server's next-turn passes (``next_turn.NextTurn``), or None: off, or an engine that cannot take them
+         (no concurrent scheduler, or a ``generate`` without ``warm``)."""
+@@ -567,7 +570,7 @@ class App:
+         stops = StopStrings(prepared.stop, self.tok, ends)
+         out: list[int] = []
+         sent = {"reasoning": 0, "content": 0}
+-        stopped = {"client": False, "stop": False, "answer": False}
++        stopped = {"client": False, "stop": False, "answer": False, "eos": False}
+         failed: list[Exception] = []
+         stream = StreamDecoder(self.tok, ends)
+         # the reasoning ends where the model's own close token does (upstream 23b943cb), not at a </think> it quotes
+@@ -620,6 +623,7 @@ class App:
+                 raw += closers[0]            # closed before the think split: a call ending an open think block answers
+             if chat and thinking:
+                 reasoning, answer = split_thinking(raw, finished=finished, close=close_at())
++                reasoning = self._visible_reasoning(reasoning, finished)
+             else:
+                 reasoning, answer = "", raw
+             answer_raw[0] = answer
+@@ -634,14 +638,18 @@ class App:
+ 
+         def on_tokens(new: list[int]) -> bool:
+             # True stops the engine after this round; engines that finish on both ranks keep calling and get True
+-            if stopped["client"] or stopped["stop"] or stopped["answer"] or failed:
++            if stopped["client"] or stopped["stop"] or stopped["answer"] or stopped["eos"] or failed:
+                 return True
+             try:
+-                if stops.strings or answer_cap is not None:
++                has_end = bool(ends) and any(t in ends for t in new)
++                if stops.strings or answer_cap is not None or has_end:
+                     kept = []
+                     for token in new:             # token by token: the round's width cannot move the cut
+                         kept.append(token)
+                         out.append(token)
++                        if ends and token in ends:
++                            stopped["eos"] = True
++                            break
+                         if stops.strings and stops.hit(out):
+                             stopped["stop"] = True
+                             break
+@@ -680,7 +688,7 @@ class App:
+             except Exception as exc:        # noqa: BLE001  raised after generate returns, never into the engine
+                 failed.append(exc)
+                 return True
+-            return stopped["client"] or stopped["stop"] or stopped["answer"]
++            return stopped["client"] or stopped["stop"] or stopped["answer"] or stopped["eos"]
+ 
+         draft = body.get("draft", True) is not False
+         # a required call keeps its gate where the calls have no grammar of their own (``calls_grammar``)
+diff --git a/src/tensorfold/engine/call_gate.py b/src/tensorfold/engine/call_gate.py
+index 715ed35..f47b92b 100644
+--- a/src/tensorfold/engine/call_gate.py
++++ b/src/tensorfold/engine/call_gate.py
+@@ -145,7 +145,7 @@ def generate_gated(generate: Callable[[list[int], int, Callable[[list[int]], boo
+ 
+     reply: list[int] = []
+     owed: list[int] = []                         # a replay's tokens already sent (a ``replay`` gate's cut)
+-    state = {"cut": False, "stopped": False, "replay": False}
++    state = {"cut": False, "stopped": False, "replay": False, "terminal": False}
+ 
+     def take(new: list[int]) -> bool:
+         if state["cut"] or state["stopped"]:
+@@ -158,12 +158,17 @@ def generate_gated(generate: Callable[[list[int], int, Callable[[list[int]], boo
+             new = list(new[k:])
+             if not new:
+                 return False
+-        hits = [(hit, getattr(gate, "replay", False)) for gate in gates if (hit := gate.cut(new)) is not None]
++        hits = [
++            (hit, getattr(gate, "replay", False), getattr(gate, "terminal", False))
++            for gate in gates
++            if (hit := gate.cut(new)) is not None
++        ]
+         if hits:
+-            (at, fix), replay = min(hits, key=lambda h: (h[0][0], h[1]))   # the earliest; a fix before a replay
++            (at, fix), replay, terminal = min(hits, key=lambda h: (h[0][0], h[1]))   # earliest; fix before replay
+             if on_cut is not None:
+                 on_cut(len(reply) + at)
+-            new, state["cut"], state["replay"] = [*new[:at], *fix][:max_tokens - len(reply)], True, replay
++            new = [*new[:at], *fix][:max_tokens - len(reply)]
++            state["cut"], state["replay"], state["terminal"] = True, replay, terminal
+         for token in new:
+             for gate in gates:
+                 gate.observe(token)
+@@ -173,7 +178,7 @@ def generate_gated(generate: Callable[[list[int], int, Callable[[list[int]], boo
+ 
+     anchor = 0                                   # reply tokens in the current run's prompt
+     runs = [generate(list(prompt), max_tokens, take)]
+-    while state["cut"] and not state["stopped"] and len(reply) < max_tokens:
++    while state["cut"] and not state["terminal"] and not state["stopped"] and len(reply) < max_tokens:
+         state["cut"] = False
+         if state["replay"]:                      # from the same prompt again: its reply comes back token for token
+             owed[:] = reply[anchor:]
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/app.py b/src/tensorfold/families/deepseek_v41/cuda/app.py
+index 1c7ab1e..fb56321 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/app.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/app.py
+@@ -110,7 +110,7 @@ class DeepSeekV41App(App):
+                     iq_boost.IQConfig.from_env(),
+                     default_temp=float(self.sampling.get("temperature", 1.0)),
+                 )
+-            except (TypeError, ValueError) as exc:
++            except (TypeError, ValueError, OverflowError) as exc:
+                 raise RequestError(f"invalid IQ option: {exc}") from None
+             prepared.iq_spec = iq_spec
+             prepared.iq_lane = iq_spec.iq_lane
+@@ -138,6 +138,7 @@ class DeepSeekV41App(App):
+         )
+         if spec.overthink_guard:
+             b_ids, nl_ids = iq_boost.boundary_sets_for_tokenizer(self.tok)
++            na_ids = iq_boost.non_alpha_ids_for_tokenizer(self.tok)
+             eff_res = iq_boost.adaptive_reserve_for(
+                 spec.soft_land_reserve, prepared.max_tokens, adaptive=spec.soft_land_adaptive
+             )
+@@ -148,6 +149,7 @@ class DeepSeekV41App(App):
+                 boundary_ids=b_ids,
+                 close_after_nl=self._think_close_after_nl(prepared, close_id),
+                 nl_ids=nl_ids,
++                non_alpha_ids=na_ids,
+                 prompt_ids=prepared.prompt,
+                 v17_compat=spec.loop_v17_compat,
+                 loop_pivot=spec.loop_pivot,
+@@ -185,9 +187,10 @@ class DeepSeekV41App(App):
+                     warn_after_nl=self._iq_cue_ids(iq_boost.SOFT_LAND_WARN_AFTER_NL_TEXT),
+                 )
+             )
+-        if spec.answer_loop_guard and ends:
++        if spec.answer_loop_guard and ends and not prepared.tools:
+             if b_ids is None:
+                 b_ids, nl_ids = iq_boost.boundary_sets_for_tokenizer(self.tok)
++            na_ids = iq_boost.non_alpha_ids_for_tokenizer(self.tok)
+             had_think, think_open = iq_boost.think_state_from_prompt(prepared.prompt)
+             gates.append(
+                 iq_boost.AnswerLoopGuard(
+@@ -195,6 +198,7 @@ class DeepSeekV41App(App):
+                     eos_id=int(ends[0]),
+                     ends=ends,
+                     boundary_ids=b_ids,
++                    non_alpha_ids=na_ids,
+                     prompt_ids=prepared.prompt,
+                     already_in_answer=(had_think and not think_open),
+                 )
+@@ -207,9 +211,8 @@ class DeepSeekV41App(App):
+         prepared = prepared if prepared is not None else self.prepare(body, chat)
+         if not _single_track:
+             iq = iq_boost.IQConfig.from_env()
+-            eb = body.get("extra_body") if isinstance(body.get("extra_body"), dict) else {}
+-            req_n = body.get("deepconf_n", eb.get("deepconf_n"))
+-            n_tracks = int(req_n) if req_n is not None else iq.deepconf_n
++            spec = getattr(prepared, "iq_spec", None)
++            n_tracks = int(spec.deepconf_n) if spec is not None else int(iq.deepconf_n)
+             if (n_tracks > 1 and not body.get("stream") and chat and prepared.thinking
+                     and not prepared.tools and prepared.grammar is None and prepared.logprobs is None
+                     and prepared.vision is None and prepared.sampling is not None
+@@ -297,6 +300,9 @@ class DeepSeekV41App(App):
+         best["stats"] = {**(best.get("stats") or {}), "deepconf_ensemble": ensemble_meta}
+         return best
+ 
++    def _visible_reasoning(self, reasoning: str, finished: bool) -> str:
++        return iq_boost.visible_reasoning_without_cues(reasoning, finished=finished)
++
+     def _visible_answer(self, answer: str, policy: ToolCallPolicy, finished: bool) -> str:
+         answer = hide_tool_calls(answer, finished=finished)     # the policy's one-call filter knows no DSML
+         return policy.content(answer, finished=finished) if policy.single else answer
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+index 6364654..19b386b 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+@@ -35,6 +35,7 @@ from tensorfold.engine.exact_sampling import Sampling
+ DSV41_ASST_ID = 128804          # <｜Assistant｜>
+ DSV41_THINK_OPEN_ID = 128821    # <think>
+ DSV41_THINK_CLOSE_ID = 128822   # </think>
++DSV41_DSML_ID = 128825          # ｜DSML｜
+ 
+ INDEX_TOPK_ENV = "TF_DSV41_INDEX_TOPK"
+ SOFT_LAND_ENV = "TF_DSV41_SOFT_LAND_RESERVE"
+@@ -67,6 +68,29 @@ LOOP_PIVOT_TEXT = (
+ )
+ LOOP_PIVOT_AFTER_NL_TEXT = LOOP_PIVOT_TEXT[1:]
+ 
++_BRACKET_THINK_CUES = (
++    SOFT_LAND_WARN_TEXT.lstrip("\n"),
++    LOOP_PIVOT_TEXT.lstrip("\n"),
++)
++
++
++def visible_reasoning_without_cues(reasoning: str, finished: bool = True) -> str:
++    """Strip engine-injected Stage-1 / Loop-Pivot bracketed directives from user-visible ``reasoning_content`` while
++    preserving strict prefix monotonicity across streaming SSE chunks (holding back any partial trailing prefix while
++    ``not finished``)."""
++    if not reasoning or "[" not in reasoning:
++        return reasoning
++    out = reasoning
++    for cue in _BRACKET_THINK_CUES:
++        if cue in out:
++            out = out.replace(cue, "")
++    if not finished and "[" in out:
++        idx = out.rfind("[")
++        tail = out[idx:]
++        if any(cue.startswith(tail) for cue in _BRACKET_THINK_CUES):
++            out = out[:idx]
++    return out
++
+ 
+ # -- 0. Configuration, Per-Request Overrides & Rank Agreement ----------------------------------------------------------
+ 
+@@ -243,6 +267,9 @@ class IQConfig:
+         )
+ 
+ 
++_IQ_LANE_TC_BIT = 1 << 20
++
++
+ @dataclass(frozen=True)
+ class RequestIQSpec:
+     """Resolved per-request gate & decode settings (merged from server ``IQConfig`` + request body overrides)."""
+@@ -257,31 +284,52 @@ class RequestIQSpec:
+     answer_temp: float | None
+     nsigma_think: float
+     nsigma_ans: float
+-    iq_lane: tuple[float | None, float, float] | None
++    deepconf_n: int
++    track_conf: bool
++    iq_lane: tuple[float | None, float, float, bool] | None
+ 
+ 
+-def pack_iq_lane(ans_temp: float | None, nsigma_think: float, nsigma_ans: float) -> list[int]:
+-    """Pack per-lane ``(ans_temp, nsigma_think, nsigma_ans)`` into 3 signed int32 words for ``IQ_LANE`` op."""
+-    w0 = -1 if ans_temp is None else round(float(ans_temp) * 10000)
+-    w1 = round(float(nsigma_think) * 10000) if nsigma_think > 0.0 else 0
+-    w2 = round(float(nsigma_ans) * 10000) if nsigma_ans > 0.0 else 0
++def pack_iq_lane(
++    ans_temp: float | None,
++    nsigma_think: float,
++    nsigma_ans: float,
++    track_conf: bool = False,
++) -> list[int]:
++    """Pack per-lane ``(ans_temp, nsigma_think, nsigma_ans, track_conf)`` into 3 signed int32 words for ``IQ_LANE``."""
++    if ans_temp is None:
++        w0 = -1
++    else:
++        at = float(ans_temp)
++        if not math.isfinite(at) or not 0.0 <= at <= 5.0:
++            raise ValueError(f"answer_temp out of range [0.0, 5.0]: {ans_temp!r}")
++        w0 = round(at * 10000)
++    nst = float(nsigma_think)
++    nsa = float(nsigma_ans)
++    if not math.isfinite(nst) or not 0.0 <= nst <= 12.0:
++        raise ValueError(f"nsigma_think out of range [0.0, 12.0]: {nsigma_think!r}")
++    if not math.isfinite(nsa) or not 0.0 <= nsa <= 12.0:
++        raise ValueError(f"nsigma_ans out of range [0.0, 12.0]: {nsigma_ans!r}")
++    w1 = round(nst * 10000) if nst > 0.0 else 0
++    w2 = (round(nsa * 10000) if nsa > 0.0 else 0) | (_IQ_LANE_TC_BIT if track_conf else 0)
+     return [int(w0), int(w1), int(w2)]
+ 
+ 
+-def unpack_iq_lane(words: Sequence[int]) -> tuple[float | None, float, float]:
+-    """Unpack 3 int32 words from ``IQ_LANE`` op into ``(ans_temp, nsigma_think, nsigma_ans)``."""
+-    w0, w1, w2 = int(words[0]), int(words[1]), int(words[2])
++def unpack_iq_lane(words: Sequence[int]) -> tuple[float | None, float, float, bool]:
++    """Unpack 3 int32 words from ``IQ_LANE`` op into ``(ans_temp, nsigma_think, nsigma_ans, track_conf)``."""
++    w0, w1, w2_raw = int(words[0]), int(words[1]), int(words[2])
++    tc = bool(w2_raw & _IQ_LANE_TC_BIT)
++    w2 = w2_raw & (_IQ_LANE_TC_BIT - 1)
+     ans_temp = None if w0 < 0 else (w0 / 10000.0)
+-    return ans_temp, max(0.0, w1 / 10000.0), max(0.0, w2 / 10000.0)
++    return ans_temp, max(0.0, w1 / 10000.0), max(0.0, w2 / 10000.0), tc
+ 
+ 
+ def effective_lane_iq(
+     iq_cfg: IQConfig | None,
+-    lane_iq: tuple[float | None, float, float] | None,
++    lane_iq: Sequence[Any] | None,
+ ) -> tuple[float | None, float, float]:
+     """Effective ``(answer_temp, nsigma_think, nsigma_ans)`` for a lane."""
+     if lane_iq is not None:
+-        return lane_iq
++        return lane_iq[0], float(lane_iq[1]), float(lane_iq[2])
+     if iq_cfg is None:
+         return None, 0.0, 0.0
+     return iq_cfg.answer_temp, iq_cfg.eff_nsigma_think, iq_cfg.eff_nsigma_ans
+@@ -296,69 +344,166 @@ def _req_lookup(body: dict[str, Any], eb: dict[str, Any], *names: str) -> tuple[
+     return False, None
+ 
+ 
++def _parse_req_bool(val: Any, name: str) -> bool:
++    if isinstance(val, bool):
++        return val
++    if isinstance(val, int) and val in (0, 1):
++        return bool(val)
++    if isinstance(val, str):
++        s = val.strip().lower()
++        if s in ("1", "true", "on"):
++            return True
++        if s in ("0", "false", "off"):
++            return False
++    raise ValueError(f"{name} must be a boolean, 0/1, or 'true'/'false', got {val!r}")
++
++
++def _parse_req_int(val: Any, name: str, lo: int, hi: int) -> int:
++    if isinstance(val, bool):
++        raise ValueError(f"{name} must be an integer in [{lo}, {hi}], got boolean {val!r}")
++    if isinstance(val, int):
++        iv = val
++    elif isinstance(val, str) and val.strip().lstrip("+-").isdigit():
++        iv = int(val.strip())
++    elif isinstance(val, float) and math.isfinite(val) and val.is_integer():
++        iv = int(val)
++    else:
++        raise ValueError(f"{name} must be an integer in [{lo}, {hi}], got {val!r}")
++    if not lo <= iv <= hi:
++        raise ValueError(f"{name} must lie in [{lo}, {hi}], got {iv}")
++    return iv
++
++
++def _parse_req_float(val: Any, name: str, lo: float, hi: float, *, allow_zero: bool = False) -> float:
++    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
++        raise ValueError(f"{name} must be a finite number, got {val!r}")
++    fv = float(val)
++    if not math.isfinite(fv):
++        raise ValueError(f"{name} must be finite, got {val!r}")
++    if allow_zero and fv == 0.0:
++        return 0.0
++    if not lo <= fv <= hi:
++        rng = f"0 or [{lo}, {hi}]" if allow_zero else f"[{lo}, {hi}]"
++        raise ValueError(f"{name} must lie in {rng}, got {fv}")
++    return fv
++
++
+ def resolve_request_iq(body: dict[str, Any], iq_cfg: IQConfig, default_temp: float = 1.0) -> RequestIQSpec:
+-    """Resolve per-request IQ gates and decode lane overrides from ``body`` / ``body['extra_body']``.
++    """Resolve & strictly validate per-request IQ gates and decode lane overrides from ``body`` / ``extra_body``.
+     - ``iq_boost: false`` cleanly turns off all gates and decode-side overrides for this request.
+     - Explicit non-default caller ``temperature`` (e.g. creative ``0.8`` or low-T ``0.2``) is never overwritten by
+       server-wide ``TF_DSV41_ANSWER_TEMP`` unless the request explicitly sets ``answer_temperature``."""
+     eb = body.get("extra_body") if isinstance(body.get("extra_body"), dict) else {}
+-    has_master, master_val = _req_lookup(body, eb, "iq_boost")
+-    def _lane_differs(at: float | None, nst: float, nsa: float) -> tuple[float | None, float, float] | None:
+-        env_tuple = (iq_cfg.answer_temp, iq_cfg.eff_nsigma_think, iq_cfg.eff_nsigma_ans)
+-        cur_tuple = (None if at is None else round(float(at), 4), round(float(nst), 4), round(float(nsa), 4))
+-        env_round = (
+-            None if env_tuple[0] is None else round(float(env_tuple[0]), 4),
+-            round(float(env_tuple[1]), 4),
+-            round(float(env_tuple[2]), 4),
++
++    def _lane_differs(
++        at: float | None, nst: float, nsa: float, tc: bool
++    ) -> tuple[float | None, float, float, bool] | None:
++        cur_tuple = (
++            None if at is None else round(float(at), 4),
++            round(float(nst), 4),
++            round(float(nsa), 4),
++            bool(tc),
+         )
+-        return None if cur_tuple == env_round else cur_tuple
+-
+-    if has_master and master_val in (False, 0, "0", "false", "off"):
+-        return RequestIQSpec(
+-            soft_land_reserve=0,
+-            soft_land_two_stage=False,
+-            soft_land_adaptive=False,
+-            overthink_guard=False,
+-            loop_pivot=False,
+-            loop_v17_compat=False,
+-            answer_loop_guard=False,
+-            answer_temp=None,
+-            nsigma_think=0.0,
+-            nsigma_ans=0.0,
+-            iq_lane=_lane_differs(None, 0.0, 0.0),
++        env_tuple = (
++            None if iq_cfg.answer_temp is None else round(float(iq_cfg.answer_temp), 4),
++            round(float(iq_cfg.eff_nsigma_think), 4),
++            round(float(iq_cfg.eff_nsigma_ans), 4),
++            bool(iq_cfg.track_conf),
+         )
++        return None if cur_tuple == env_tuple else cur_tuple
++
++    has_dn, dn_val = _req_lookup(body, eb, "deepconf_n")
++    req_deepconf_n = (
++        _parse_req_int(dn_val, "deepconf_n", 1, 16)
++        if (has_dn and dn_val is not None)
++        else iq_cfg.deepconf_n
++    )
++
++    has_master, master_val = _req_lookup(body, eb, "iq_boost")
++    if has_master and master_val is not None:
++        master_on = _parse_req_bool(master_val, "iq_boost")
++        if not master_on:
++            return RequestIQSpec(
++                soft_land_reserve=0,
++                soft_land_two_stage=False,
++                soft_land_adaptive=False,
++                overthink_guard=False,
++                loop_pivot=False,
++                loop_v17_compat=False,
++                answer_loop_guard=False,
++                answer_temp=None,
++                nsigma_think=0.0,
++                nsigma_ans=0.0,
++                deepconf_n=1,
++                track_conf=False,
++                iq_lane=_lane_differs(None, 0.0, 0.0, False),
++            )
+ 
+     has_sl, sl_val = _req_lookup(body, eb, "soft_land_reserve")
+-    sl_reserve = max(0, int(sl_val)) if (has_sl and sl_val is not None) else iq_cfg.soft_land_reserve
++    sl_reserve = (
++        _parse_req_int(sl_val, "soft_land_reserve", 0, 1_048_576)
++        if (has_sl and sl_val is not None)
++        else iq_cfg.soft_land_reserve
++    )
+ 
+     has_ts, ts_val = _req_lookup(body, eb, "soft_land_two_stage")
+-    sl_two_stage = bool(ts_val) if (has_ts and ts_val is not None) else iq_cfg.soft_land_two_stage
++    sl_two_stage = (
++        _parse_req_bool(ts_val, "soft_land_two_stage")
++        if (has_ts and ts_val is not None)
++        else iq_cfg.soft_land_two_stage
++    )
+ 
+     has_ad, ad_val = _req_lookup(body, eb, "soft_land_adaptive")
+-    sl_adaptive = bool(ad_val) if (has_ad and ad_val is not None) else iq_cfg.soft_land_adaptive
++    sl_adaptive = (
++        _parse_req_bool(ad_val, "soft_land_adaptive")
++        if (has_ad and ad_val is not None)
++        else iq_cfg.soft_land_adaptive
++    )
+ 
+     has_og, og_val = _req_lookup(body, eb, "overthink_guard")
+-    overthink = bool(og_val) if (has_og and og_val is not None) else iq_cfg.overthink_guard
++    overthink = (
++        _parse_req_bool(og_val, "overthink_guard")
++        if (has_og and og_val is not None)
++        else iq_cfg.overthink_guard
++    )
+ 
+     has_lp, lp_val = _req_lookup(body, eb, "loop_pivot")
+-    loop_pivot = bool(lp_val) if (has_lp and lp_val is not None) else iq_cfg.loop_pivot
++    loop_pivot = (
++        _parse_req_bool(lp_val, "loop_pivot")
++        if (has_lp and lp_val is not None)
++        else iq_cfg.loop_pivot
++    )
+ 
+     has_v17, v17_val = _req_lookup(body, eb, "loop_v17_compat")
+-    loop_v17 = bool(v17_val) if (has_v17 and v17_val is not None) else iq_cfg.loop_v17_compat
++    loop_v17 = (
++        _parse_req_bool(v17_val, "loop_v17_compat")
++        if (has_v17 and v17_val is not None)
++        else iq_cfg.loop_v17_compat
++    )
+ 
+     has_alg, alg_val = _req_lookup(body, eb, "answer_loop_guard")
+-    ans_loop = bool(alg_val) if (has_alg and alg_val is not None) else iq_cfg.answer_loop_guard
++    ans_loop = (
++        _parse_req_bool(alg_val, "answer_loop_guard")
++        if (has_alg and alg_val is not None)
++        else iq_cfg.answer_loop_guard
++    )
+ 
+     has_at, at_val = _req_lookup(body, eb, "answer_temperature", "answer_temp")
+     if has_at:
+-        if at_val is None or float(at_val) < 0.0:
++        if at_val is None or (
++            isinstance(at_val, (int, float))
++            and not isinstance(at_val, bool)
++            and math.isfinite(float(at_val))
++            and float(at_val) < 0.0
++        ):
+             ans_temp = None
+         else:
+-            ans_temp = min(5.0, max(0.0, float(at_val)))
++            ans_temp = _parse_req_float(at_val, "answer_temperature", 0.0, 5.0)
+     else:
+         raw_req_temp = body.get("temperature")
+-        if raw_req_temp is not None and abs(float(raw_req_temp) - float(default_temp)) > 1e-6:
+-            ans_temp = None
++        if raw_req_temp is not None:
++            rt = float(raw_req_temp)
++            ans_temp = None if (math.isfinite(rt) and abs(rt - float(default_temp)) > 1e-6) else iq_cfg.answer_temp
+         else:
+             ans_temp = iq_cfg.answer_temp
+ 
+@@ -366,15 +511,16 @@ def resolve_request_iq(body: dict[str, Any], iq_cfg: IQConfig, default_temp: flo
+     ns_a = iq_cfg.eff_nsigma_ans
+     has_ns, ns_val = _req_lookup(body, eb, "top_nsigma")
+     if has_ns:
+-        v = 0.0 if ns_val is None else max(0.0, float(ns_val))
++        v = 0.0 if ns_val is None else _parse_req_float(ns_val, "top_nsigma", 0.5, 12.0, allow_zero=True)
+         ns_t, ns_a = v, v
+     has_nst, nst_val = _req_lookup(body, eb, "top_nsigma_think")
+     if has_nst:
+-        ns_t = 0.0 if nst_val is None else max(0.0, float(nst_val))
++        ns_t = 0.0 if nst_val is None else _parse_req_float(nst_val, "top_nsigma_think", 0.5, 12.0, allow_zero=True)
+     has_nsa, nsa_val = _req_lookup(body, eb, "top_nsigma_ans")
+     if has_nsa:
+-        ns_a = 0.0 if nsa_val is None else max(0.0, float(nsa_val))
++        ns_a = 0.0 if nsa_val is None else _parse_req_float(nsa_val, "top_nsigma_ans", 0.5, 12.0, allow_zero=True)
+ 
++    eff_tc = bool(iq_cfg.track_conf or req_deepconf_n > 1)
+     return RequestIQSpec(
+         soft_land_reserve=sl_reserve,
+         soft_land_two_stage=sl_two_stage,
+@@ -386,7 +532,9 @@ def resolve_request_iq(body: dict[str, Any], iq_cfg: IQConfig, default_temp: flo
+         answer_temp=ans_temp,
+         nsigma_think=ns_t,
+         nsigma_ans=ns_a,
+-        iq_lane=_lane_differs(ans_temp, ns_t, ns_a),
++        deepconf_n=req_deepconf_n,
++        track_conf=eff_tc,
++        iq_lane=_lane_differs(ans_temp, ns_t, ns_a, eff_tc),
+     )
+ 
+ 
+@@ -412,13 +560,15 @@ def index_topk_override(default_topk: int, cand_blocks: int, cand_block_size: in
+ 
+ 
+ @functools.lru_cache(maxsize=4)
+-def _cached_boundary_sets(vocab_size: int, tok_obj_id: int, tok_ref: Any) -> tuple[frozenset[int], frozenset[int]]:
+-    """Compute (boundary_token_ids, newline_ending_token_ids) once per tokenizer instance."""
++def _cached_token_sets(
++    vocab_size: int, tok_obj_id: int, tok_ref: Any
++) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
++    """Compute (boundary_token_ids, newline_ending_token_ids, non_alphabetic_token_ids) once per tokenizer instance."""
+     boundary: set[int] = set()
+     nl_end: set[int] = set()
++    non_alpha: set[int] = set()
+     decode = tok_ref.decode
+     limit = min(int(vocab_size), 131072)
+-    # Batch decode in chunks for fast <15ms startup caching
+     for base in range(0, limit, 512):
+         hi = min(limit, base + 512)
+         for tid in range(base, hi):
+@@ -433,13 +583,23 @@ def _cached_boundary_sets(vocab_size: int, tok_obj_id: int, tok_ref: Any) -> tup
+                 nl_end.add(tid)
+             elif s.endswith((". ", "? ", "! ", "。\n", "। ")):
+                 boundary.add(tid)
+-    return frozenset(boundary), frozenset(nl_end)
++            if not any(ch.isalpha() for ch in s):
++                non_alpha.add(tid)
++    return frozenset(boundary), frozenset(nl_end), frozenset(non_alpha)
+ 
+ 
+ def boundary_sets_for_tokenizer(tok: Any) -> tuple[frozenset[int], frozenset[int]]:
+     get_vocab_size = getattr(tok, "get_vocab_size", None)
+     vsize = int(get_vocab_size()) if callable(get_vocab_size) else 129280
+-    return _cached_boundary_sets(vsize, id(tok), tok)
++    b_ids, nl_ids, _ = _cached_token_sets(vsize, id(tok), tok)
++    return b_ids, nl_ids
++
++
++def non_alpha_ids_for_tokenizer(tok: Any) -> frozenset[int]:
++    get_vocab_size = getattr(tok, "get_vocab_size", None)
++    vsize = int(get_vocab_size()) if callable(get_vocab_size) else 129280
++    _, _, na_ids = _cached_token_sets(vsize, id(tok), tok)
++    return na_ids
+ 
+ 
+ def adaptive_reserve_for(
+@@ -489,6 +649,7 @@ class SoftLandGate:
+     Zero effect whenever ``</think>`` closes naturally before the threshold."""
+ 
+     replay = False
++    terminal = False
+     gate_kind = "soft_land"
+ 
+     def __init__(
+@@ -525,6 +686,8 @@ class SoftLandGate:
+         self.fired = False
+         self.forced_close = False
+         self._expected_stage2_pos = -1
++        max_w = max(len(self.warn), len(self.warn_after_nl), 1)
++        self._recent_obs: deque[int] = deque(maxlen=max_w)
+ 
+         self.eff_reserve = adaptive_reserve_for(
+             reserve, self.max_tokens, adaptive=adaptive, min_max_tokens=min_max_tokens
+@@ -556,12 +719,14 @@ class SoftLandGate:
+         return self.count + at + off
+ 
+     def cut(self, tokens: Sequence[int]) -> tuple[int, list[int]] | None:
+-        self._expected_stage2_pos = -1
++        if self._expected_stage2_pos <= self.count:
++            self._expected_stage2_pos = -1
+         if not self.open or self.forced_close or self.hard_cut <= 0:
+             return None
+         for i, raw in enumerate(tokens):
+             tok = int(raw)
+             if tok == self.think_end:
++                self._expected_stage2_pos = -1
+                 return None
+             pos = self.count + i + 1
+             if tok in self.ends:
+@@ -603,7 +768,13 @@ class SoftLandGate:
+             self.open = False
+             return
+         if self.use_stage1 and self.stage == 0:
+-            if (pos >= self.stage1_soft and tok in self.boundary_ids) or pos >= self.stage1_hard:
++            self._recent_obs.append(tok)
++            obs_list = list(self._recent_obs)
++            if (self.warn and len(obs_list) >= len(self.warn) and obs_list[-len(self.warn):] == self.warn) or (
++                self.warn_after_nl
++                and len(obs_list) >= len(self.warn_after_nl)
++                and obs_list[-len(self.warn_after_nl):] == self.warn_after_nl
++            ):
+                 self.stage = 1
+                 self.warned = True
+                 self.fired = True
+@@ -620,9 +791,11 @@ class OverthinkLoopGuard:
+        a pivot-and-summarize cue inside ``<think>`` and grants up to ``pivot_window`` tokens to conclude cleanly."""
+ 
+     replay = False
++    terminal = False
+ 
+     SHORT_MAX_P = 12
+     SHORT_MIN_RUN = 192
++    NON_ALPHA_MIN_RUN = 2048
+     WARM_TOKENS = 64
+     LONG_GRAM = 32
+     LONG_MIN_P = 9
+@@ -640,6 +813,7 @@ class OverthinkLoopGuard:
+         close_after_nl: Sequence[int] | None = None,
+         nl_ids: frozenset[int] = frozenset(),
+         *,
++        non_alpha_ids: frozenset[int] = frozenset(),
+         prompt_ids: Sequence[int] = (),
+         v17_compat: bool = False,
+         loop_pivot: bool = False,
+@@ -655,6 +829,7 @@ class OverthinkLoopGuard:
+         self.ends = frozenset(int(t) for t in ends)
+         self.boundary_ids = boundary_ids
+         self.nl_ids = nl_ids
++        self.non_alpha_ids = non_alpha_ids
+ 
+         if v17_compat:
+             self.rum_warm = 1536
+@@ -795,7 +970,12 @@ class OverthinkLoopGuard:
+         runs = self.runs
+         for p in range(1, self.SHORT_MAX_P + 1):
+             runs[p] = runs[p] + 1 if n - 1 - p >= self.pivot_at and tokens[n - 1 - p] == token else 0
+-            if runs[p] >= 96 and post >= 112:
++            need_p = (
++                self.NON_ALPHA_MIN_RUN
++                if (self.non_alpha_ids and all(t in self.non_alpha_ids for t in tokens[n - p:n]))
++                else 96
++            )
++            if runs[p] >= need_p and post >= 112:
+                 return "soft"
+         soft_win = max(64, self.pivot_window - 128)
+         if post >= soft_win and token in self.boundary_ids:
+@@ -819,13 +999,20 @@ class OverthinkLoopGuard:
+         tokens.append(token)
+         n = len(tokens)
+ 
+-        # 1. Short verbatim cycle
++        # 1. Short verbatim cycle (exempting non-alphabetic LUT/table/box runs below NON_ALPHA_MIN_RUN)
+         runs = self.runs
+         fired = None
++        na = self.non_alpha_ids
+         for p in range(1, self.SHORT_MAX_P + 1):
+             runs[p] = runs[p] + 1 if n - 1 - p >= 0 and tokens[n - 1 - p] == token else 0
+-            if fired is None and runs[p] >= self.SHORT_MIN_RUN and n - self.SHORT_MIN_RUN - p >= self.WARM_TOKENS:
+-                fired = p
++            if fired is None and runs[p] >= self.SHORT_MIN_RUN:
++                min_run = (
++                    self.NON_ALPHA_MIN_RUN
++                    if (na and all(t in na for t in tokens[n - p:n]))
++                    else self.SHORT_MIN_RUN
++                )
++                if runs[p] >= min_run and n - min_run - p >= self.WARM_TOKENS:
++                    fired = p
+         if fired is not None:
+             self.prev32.append(0)
+             return fired
+@@ -889,34 +1076,31 @@ class OverthinkLoopGuard:
+             while count < need and tokens[i] == tokens[i - p]:
+                 count, i = count + 1, i - 1
+         self.trail = (p, n, count)
+-        return p if count >= need else None
++        if count >= need:
++            if self.non_alpha_ids and all(t in self.non_alpha_ids for t in tokens[n - p:n]) and count < self.NON_ALPHA_MIN_RUN:
++                return None
++            return p
++        return None
+ 
+ 
+ class AnswerLoopGuard:
+-    """Post-``</think>`` degenerate loop guard.
+-    Watches ONLY visible answer tokens after ``think_end`` closes, catching:
+-    1. Short verbatim cycles (period 1..16, run >= 192 after 64 answer tokens),
+-    2. Medium/long verbatim blocks (32-gram anchor, period >= 9, verbatim repeat >= max(p, 512)),
+-    3. Severe non-prompt 24-gram rumination spirals (>= 8 spaced occurrences of a >=12-distinct-token 24-gram
+-       within 3,072 answer tokens after 2,048 answer tokens, aligned to a newline/sentence boundary).
+-    Ends the runaway answer cleanly with ``[eos_id]`` without injecting any synthetic text into ``content``."""
++    """Verbatim-only post-``</think>`` degenerate loop guard.
++    - Strictly terminal (``terminal = True``): ends runaway verbatim answer cycles cleanly with ``[eos_id]`` without
++      triggering continuation re-prefill.
++    - Uses ONLY exact verbatim repetition (never fuzzy n-gram rumination), exempts non-alphabetic LUT/table/box runs
++      up to ``NON_ALPHA_MIN_RUN = 2048``, and suspends automatically once ``<｜DSML｜`` tool-call markup begins."""
+ 
+     replay = False
++    terminal = True
+     gate_kind = "answer_loop"
+ 
+     SHORT_MAX_P = 16
+     SHORT_MIN_RUN = 192
++    NON_ALPHA_MIN_RUN = 2048
+     WARM_TOKENS = 64
+     LONG_GRAM = 32
+     LONG_MIN_P = 9
+     LONG_MIN_REP = 512
+-    RUM_WARM = 2048
+-    RUM_GRAM = 24
+-    RUM_DISTINCT = 12
+-    RUM_MIN_GAP = 64
+-    RUM_WINDOW = 3072
+-    RUM_HITS = 8
+-    RUM_ALIGN_MAX = 48
+ 
+     def __init__(
+         self,
+@@ -925,6 +1109,8 @@ class AnswerLoopGuard:
+         ends: Sequence[int] = (),
+         boundary_ids: frozenset[int] = frozenset(),
+         *,
++        non_alpha_ids: frozenset[int] = frozenset(),
++        dsml_id: int = DSV41_DSML_ID,
+         prompt_ids: Sequence[int] = (),
+         already_in_answer: bool = False,
+     ) -> None:
+@@ -932,9 +1118,11 @@ class AnswerLoopGuard:
+         self.eos_id = int(eos_id)
+         self.ends = frozenset(int(t) for t in ends)
+         self.boundary_ids = boundary_ids
+-        self.prompt_grams = _hash_prompt_ngrams(prompt_ids, self.RUM_GRAM)
++        self.non_alpha_ids = non_alpha_ids
++        self.dsml_id = int(dsml_id)
+ 
+         self.in_answer = bool(already_in_answer)
++        self.in_dsml = False
+         self.done = False
+         self.fired = False
+         self.period: int | None = None
+@@ -943,20 +1131,16 @@ class AnswerLoopGuard:
+         self.last32: dict[int, int] = {}
+         self.prev32: list[int] = []
+         self.trail = (0, 0, 0)
+-        self.rum_occ: dict[int, list[int]] = {}
+-        self.rum_armed_at = 0
+-        self.rum_period = 0
+ 
+     def cut(self, tokens: Sequence[int]) -> tuple[int, list[int]] | None:
+-        if self.done or self.fired:
++        if self.done or self.fired or self.in_dsml:
+             return None
+         size = len(self.tokens)
+         saved_in_ans = self.in_answer
++        saved_dsml = self.in_dsml
+         saved_runs = list(self.runs)
+         saved_trail = self.trail
+-        saved_armed = (self.rum_armed_at, self.rum_period)
+         added32: list[tuple[int, int | None]] = []
+-        added_rum: list[int] = []
+         try:
+             for i, raw in enumerate(tokens):
+                 tok = int(raw)
+@@ -966,12 +1150,16 @@ class AnswerLoopGuard:
+                     if tok == self.think_end:
+                         self.in_answer = True
+                     continue
+-                hit = self._step(tok, added32, added_rum)
++                if tok == self.dsml_id:
++                    self.in_dsml = True
++                    return None
++                hit = self._step(tok, added32)
+                 if hit is not None:
+                     return i + 1, [self.eos_id]
+             return None
+         finally:
+             self.in_answer = saved_in_ans
++            self.in_dsml = saved_dsml
+             del self.tokens[size:]
+             del self.prev32[size:]
+             for key, before in reversed(added32):
+@@ -979,15 +1167,8 @@ class AnswerLoopGuard:
+                     self.last32.pop(key, None)
+                 else:
+                     self.last32[key] = before
+-            for kr in reversed(added_rum):
+-                lst = self.rum_occ.get(kr)
+-                if lst:
+-                    lst.pop()
+-                    if not lst:
+-                        del self.rum_occ[kr]
+             self.runs = saved_runs
+             self.trail = saved_trail
+-            self.rum_armed_at, self.rum_period = saved_armed
+ 
+     def observe(self, token: int) -> None:
+         tok = int(token)
+@@ -1002,7 +1183,13 @@ class AnswerLoopGuard:
+             if tok == self.think_end:
+                 self.in_answer = True
+             return
+-        hit = self._step(tok, None, None)
++        if tok == self.dsml_id:
++            self.in_dsml = True
++            self.done = True
++            return
++        if self.in_dsml:
++            return
++        hit = self._step(tok, None)
+         if hit is not None:
+             self.period = hit
+             self.fired = True
+@@ -1012,7 +1199,6 @@ class AnswerLoopGuard:
+         self,
+         token: int,
+         added32: list[tuple[int, int | None]] | None,
+-        added_rum: list[int] | None,
+     ) -> int | None:
+         tokens = self.tokens
+         tokens.append(token)
+@@ -1020,10 +1206,17 @@ class AnswerLoopGuard:
+ 
+         runs = self.runs
+         fired = None
++        na = self.non_alpha_ids
+         for p in range(1, self.SHORT_MAX_P + 1):
+             runs[p] = runs[p] + 1 if n - 1 - p >= 0 and tokens[n - 1 - p] == token else 0
+-            if fired is None and runs[p] >= self.SHORT_MIN_RUN and n - self.SHORT_MIN_RUN - p >= self.WARM_TOKENS:
+-                fired = p
++            if fired is None and runs[p] >= self.SHORT_MIN_RUN:
++                min_run = (
++                    self.NON_ALPHA_MIN_RUN
++                    if (na and all(t in na for t in tokens[n - p:n]))
++                    else self.SHORT_MIN_RUN
++                )
++                if runs[p] >= min_run and n - min_run - p >= self.WARM_TOKENS:
++                    fired = p
+         if fired is not None:
+             self.prev32.append(0)
+             return fired
+@@ -1037,32 +1230,7 @@ class AnswerLoopGuard:
+             self.last32[key32] = n
+             if added32 is not None:
+                 added32.append((key32, before))
+-        if fired is not None:
+-            return fired
+-
+-        if n >= self.RUM_WARM:
+-            gram = tuple(tokens[n - self.RUM_GRAM:n])
+-            if len(set(gram)) >= self.RUM_DISTINCT:
+-                kr = hash(gram)
+-                if kr not in self.prompt_grams:
+-                    occ = self.rum_occ.get(kr)
+-                    if occ is None:
+-                        self.rum_occ[kr] = [n]
+-                        if added_rum is not None:
+-                            added_rum.append(kr)
+-                    elif n - occ[-1] >= self.RUM_MIN_GAP:
+-                        occ.append(n)
+-                        if added_rum is not None:
+-                            added_rum.append(kr)
+-                        cutoff = n - self.RUM_WINDOW
+-                        recent = [pos for pos in occ if pos >= cutoff]
+-                        if len(recent) >= self.RUM_HITS and self.rum_armed_at == 0:
+-                            self.rum_armed_at = n
+-                            self.rum_period = recent[-1] - recent[-2]
+-            if self.rum_armed_at > 0:
+-                if token in self.boundary_ids or (n - self.rum_armed_at) >= self.RUM_ALIGN_MAX:
+-                    return max(1, self.rum_period)
+-        return None
++        return fired
+ 
+     def _check_long(self, n: int) -> int | None:
+         if n < self.LONG_GRAM + self.LONG_MIN_P:
+@@ -1085,7 +1253,11 @@ class AnswerLoopGuard:
+             while count < need and tokens[i] == tokens[i - p]:
+                 count, i = count + 1, i - 1
+         self.trail = (p, n, count)
+-        return p if count >= need else None
++        if count >= need:
++            if self.non_alpha_ids and all(t in self.non_alpha_ids for t in tokens[n - p:n]) and count < self.NON_ALPHA_MIN_RUN:
++                return None
++            return p
++        return None
+ 
+ 
+ # -- 2. Phase-Split Decoding (<think> -> Answer) & Full-Vocab Top-n*sigma Filtering ------------------------------------
+@@ -1114,19 +1286,21 @@ def think_state_from_prompt(
+     if ids is None or not prompt:
+         return False, False
+     asst_id, open_id, close_id = ids
+-    last_open = -1
+-    last_close = -1
++    asst_idx = -1
+     for idx in range(len(prompt) - 1, -1, -1):
+-        t = int(prompt[idx])
+-        if t == open_id and last_open < 0:
+-            last_open = idx
+-        elif t == close_id and last_close < 0:
+-            last_close = idx
+-        elif t == asst_id:
++        if int(prompt[idx]) == asst_id:
++            asst_idx = idx
+             break
+-    if last_open < 0:
++    if asst_idx >= 0:
++        if asst_idx + 1 >= len(prompt) or int(prompt[asst_idx + 1]) != open_id:
++            return False, False
++        closed = any(int(t) == close_id for t in prompt[asst_idx + 2:])
++        return True, not closed
++    first_open = next((i for i, t in enumerate(prompt) if int(t) == open_id), -1)
++    if first_open < 0:
+         return False, False
+-    return True, last_open > last_close
++    closed = any(int(t) == close_id for t in prompt[first_open + 1:])
++    return True, not closed
+ 
+ 
+ def row_sampling(
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/multi.py b/src/tensorfold/families/deepseek_v41/cuda/multi.py
+index 65bc4a9..bc2e6b0 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/multi.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/multi.py
+@@ -1857,6 +1857,10 @@ class MultiDecoder:
+         if iq_lane is not None:
+             self._emit(IQ_LANE, [sid, *iq_boost.pack_iq_lane(*iq_lane)])
+             lane.iq_lane = iq_lane
++            if len(iq_lane) >= 4 and iq_lane[3] and lane.conf_tracker is None:
++                lane.conf_tracker = iq_boost.ConfTracker()
++            elif len(iq_lane) >= 4 and not iq_lane[3]:
++                lane.conf_tracker = None
+         if encoded is not None:
+             s.encoded = None        # the lane holds them now, until its first token (_fill)
+         if job is not None:
+@@ -2520,6 +2524,10 @@ class MultiDecoder:
+             lane = self.lanes.get(p[0])
+             if lane is not None:
+                 lane.iq_lane = iq_boost.unpack_iq_lane(p[1:4])
++                if lane.iq_lane[3] and lane.conf_tracker is None:
++                    lane.conf_tracker = iq_boost.ConfTracker()
++                elif not lane.iq_lane[3]:
++                    lane.conf_tracker = None
+             return []
+         if op == SHAPE:
+             from tensorfold.engine import grammar
+@@ -2961,8 +2969,6 @@ class MultiDecoder:
+             if w_cfg is not None and getattr(w_cfg, "vocab_size", 0) > iq_boost.DSV41_THINK_CLOSE_ID:
+                 if first == iq_boost.DSV41_THINK_CLOSE_ID:
+                     lane.think_open = False
+-                elif first == iq_boost.DSV41_THINK_OPEN_ID:
+-                    lane.had_think, lane.think_open = True, True
+         except BaseException:
+             if lane.fill is not None:
+                 lane.fill.drain()
+@@ -3079,7 +3085,7 @@ class MultiDecoder:
+             logits_smp = iq_boost.apply_top_nsigma_grouped(self.w, logits_cat, ng_pairs) if ng_pairs else logits_cat
+             sampled = sample_parts(self.w, logits_smp, parts)
+             firsts = [rows_s[0] for rows_s in sampled]
+-            if iq is not None and iq.track_conf:
++            if any(getattr(l, "conf_tracker", None) is not None for l in done_lanes):
+                 tc = [(u, l, f) for u, (l, f) in enumerate(zip(done_lanes, firsts)) if l.conf_tracker is not None]
+                 if tc:
+                     lps = iq_boost.compute_chosen_logprobs(self.w, logits_cat, [u for u, _, _ in tc],
+@@ -3089,11 +3095,8 @@ class MultiDecoder:
+                             l.conf_tracker.update([lp], [l.had_think and not l.think_open])
+             has_tv = self.w.cfg.vocab_size > iq_boost.DSV41_THINK_CLOSE_ID
+             for u, (lane, first) in enumerate(zip(done_lanes, firsts)):
+-                if has_tv:
+-                    if first == iq_boost.DSV41_THINK_CLOSE_ID:
+-                        lane.think_open = False
+-                    elif first == iq_boost.DSV41_THINK_OPEN_ID:
+-                        lane.had_think, lane.think_open = True, True
++                if has_tv and first == iq_boost.DSV41_THINK_CLOSE_ID:
++                    lane.think_open = False
+                 constraint = getattr(lane, "constraint", None)
+                 if constraint is not None:
+                     constraint.advance([first])
+@@ -3289,7 +3292,7 @@ class MultiDecoder:
+             if lane.probs is not None:                   # its kept rows' logprobs (every rank, in lane order)
+                 self._capture(lane, logits, rows[:keep], [lane.st.pos + 1 + r for r in range(keep)],
+                               rows=list(range(a0, a0 + keep)))
+-        if not warm and iq is not None and iq.track_conf:
++        if not warm and any(l.conf_tracker is not None for l in lanes):
+             conf_rows, conf_toks, conf_slices = [], [], []
+             for lane, rows, keep, a0 in zip(lanes, sampled, keeps, starts):
+                 if lane.conf_tracker is not None and keep > 0:
+@@ -3307,8 +3310,6 @@ class MultiDecoder:
+                             ans_flags.append(lane.had_think and not t_open)
+                             if has_tv and tok_c == iq_boost.DSV41_THINK_CLOSE_ID:
+                                 t_open = False
+-                            elif has_tv and tok_c == iq_boost.DSV41_THINK_OPEN_ID:
+-                                t_open = True
+                         lane.conf_tracker.update(all_lps[c0:c1], ans_flags)
+         mforward.commit(w, core.b, core.slots, [(starts[i], keeps[i], l.slot, l.st.pos) for i, l in enumerate(lanes)],
+                         core.ctab, core.ttab)
+@@ -3366,8 +3367,6 @@ class MultiDecoder:
+                 for tok_n in new:
+                     if tok_n == iq_boost.DSV41_THINK_CLOSE_ID:
+                         lane.think_open = False
+-                    elif tok_n == iq_boost.DSV41_THINK_OPEN_ID:
+-                        lane.had_think, lane.think_open = True, True
+             if not warm:
+                 self._emit_tokens(lane, emit)
+             ends = self.eos if lane.stop_eos else ()
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/prefill.py b/src/tensorfold/families/deepseek_v41/cuda/prefill.py
+index 115ce82..0a12e6d 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/prefill.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/prefill.py
+@@ -350,11 +350,15 @@ class PromptFill:
+             self.keep(self.kept)
+         if constraint is not None:
+             constraint.mask(self.logits, constraint.window([0], [-1]), self.e.w.vocab_offset)
+-        iq = iq_boost.IQConfig.from_env()
+-        ans_t, ns_think, ns_ans = iq_boost.effective_lane_iq(iq, self.iq_lane)
+-        eff_smp = iq_boost.row_sampling(self.sampling, self.had_think, self.think_open, ans_t)
+-        ns = iq_boost.row_nsigma(self.had_think, self.think_open, ns_think, ns_ans, eff_smp)
+-        logits_use = iq_boost.apply_top_nsigma(self.e.w, self.logits, [0], ns) if ns > 0.0 else self.logits
++        if getattr(self.e, "concurrent", False):
++            iq = iq_boost.IQConfig.from_env()
++            ans_t, ns_think, ns_ans = iq_boost.effective_lane_iq(iq, self.iq_lane)
++            eff_smp = iq_boost.row_sampling(self.sampling, self.had_think, self.think_open, ans_t)
++            ns = iq_boost.row_nsigma(self.had_think, self.think_open, ns_think, ns_ans, eff_smp)
++            logits_use = iq_boost.apply_top_nsigma(self.e.w, self.logits, [0], ns) if ns > 0.0 else self.logits
++        else:
++            eff_smp = self.sampling
++            logits_use = self.logits
+         (first,), _ = sample.target_rows(self.e.w, logits_use, [self.n], eff_smp)
+         if constraint is not None:
+             constraint.advance([first])
+diff --git a/tests/test_deepseek_v41_iq_boost.py b/tests/test_deepseek_v41_iq_boost.py
+index 2a04f03..c82c5d4 100644
+--- a/tests/test_deepseek_v41_iq_boost.py
++++ b/tests/test_deepseek_v41_iq_boost.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ from pathlib import Path
+ from types import SimpleNamespace
+ 
+@@ -238,9 +239,10 @@ def test_soft_thinking_embed_and_mixture_computation():
+ 
+ 
+ def test_csa2_index_topk_override(monkeypatch):
+-    cfg_path = Path("<DSV41_MODEL_DIR>")
++    model_dir = os.environ.get("DSV41_MODEL_DIR", "")
++    cfg_path = Path(model_dir) / "config.json" if model_dir else Path("nonexistent_config.json")
+     if not cfg_path.is_file():
+-        pytest.skip("checkpoint config.json not mounted")
++        pytest.skip("checkpoint config.json not set via DSV41_MODEL_DIR")
+     raw = json.loads(cfg_path.read_text())
+ 
+     monkeypatch.delenv("TF_DSV41_INDEX_TOPK", raising=False)
+@@ -337,8 +339,9 @@ def test_vprod18_two_stage_soft_land_and_adaptive_reserve():
+     assert iq_boost.adaptive_reserve_for(1920, 65536, adaptive=True) == 6144
+     assert iq_boost.adaptive_reserve_for(1920, 32768, adaptive=False) == 1920
+ 
+-    tok_path = Path("<DSV41_MODEL_DIR>")
+-    if tok_path.is_file():
++    model_dir = os.environ.get("DSV41_MODEL_DIR", "")
++    tok_path = Path(model_dir) / "tokenizer.json" if model_dir else None
++    if tok_path is not None and tok_path.is_file():
+         from tokenizers import Tokenizer
+ 
+         tok = Tokenizer.from_file(str(tok_path))
+@@ -557,13 +560,158 @@ def test_vprod18_non_thinking_zero_ulp_and_request_overrides(monkeypatch):
+     # Creative request with explicit temperature=0.8: server-wide answer_temp=0.10 MUST NOT override 0.8!
+     s_cre = iq_boost.resolve_request_iq({"temperature": 0.8}, cfg, default_temp=1.0)
+     assert s_cre.answer_temp is None
+-    assert s_cre.iq_lane == (None, 2.8, 0.0)
+-    assert iq_boost.unpack_iq_lane(iq_boost.pack_iq_lane(*s_cre.iq_lane)) == (None, 2.8, 0.0)
++    assert s_cre.iq_lane == (None, 2.8, 0.0, False)
++    assert iq_boost.unpack_iq_lane(iq_boost.pack_iq_lane(*s_cre.iq_lane)) == (None, 2.8, 0.0, False)
+ 
+     # Master switch iq_boost=False: disables all gates and lane decode mods
+     s_off = iq_boost.resolve_request_iq({"extra_body": {"iq_boost": False}}, cfg, default_temp=1.0)
+     assert s_off.soft_land_reserve == 0
+     assert not s_off.overthink_guard
+-    assert s_off.iq_lane == (None, 0.0, 0.0)
++    assert s_off.deepconf_n == 1
++    assert s_off.iq_lane == (None, 0.0, 0.0, False)
++
++
++def test_adversarial_hardening_terminal_gate_validation_cues_and_tables(monkeypatch):
++    think_end = iq_boost.DSV41_THINK_CLOSE_ID
++
++    # 1. CRITICAL-1: AnswerLoopGuard inside generate_gated must terminate in ONE run with ZERO post-EOS re-prefill!
++    ans_guard = iq_boost.AnswerLoopGuard(think_end=think_end, eos_id=1, ends=(1,))
++    assert ans_guard.terminal is True
++    gen_calls = []
++
++    def gen_runaway_ans(ids, count, feed):
++        gen_calls.append(list(ids))
++        if len(gen_calls) == 1:
++            seq = [50, think_end] + list(range(200, 275)) + [400, 401] * 115
++            for t in seq:
++                if feed([t]):
++                    break
++        else:
++            feed([99999, 1])  # must NEVER be called!
++        return {"rounds": 1}
++
++    emitted: list[int] = []
++    generate_gated(
++        gen_runaway_ans,
++        [10, iq_boost.DSV41_ASST_ID, iq_boost.DSV41_THINK_OPEN_ID],
++        4096,
++        [ans_guard],
++        lambda new: (emitted.extend(new), False)[1],  # even when on_tokens returns False!
++    )
++    assert len(gen_calls) == 1
++    assert ans_guard.fired and ans_guard.period == 2
++    assert emitted[-1] == 1 and 99999 not in emitted
++
++    # 2. CRITICAL-2: Strict input validation prevents int32 overflow, NaN/inf, bool traps, and deepconf_n bombs
++    cfg = iq_boost.IQConfig(soft_land_reserve=1920, overthink_guard=True, answer_loop_guard=True)
++    for bad in (
++        {"top_nsigma": 1e20},
++        {"top_nsigma": float("inf")},
++        {"top_nsigma_think": 0.1},
++        {"answer_temperature": float("nan")},
++        {"answer_temperature": True},
++        {"soft_land_reserve": -10},
++        {"soft_land_reserve": True},
++        {"deepconf_n": 100000},
++        {"deepconf_n": 0},
++        {"deepconf_n": "abc"},
++        {"iq_boost": "maybe"},
++        {"soft_land_two_stage": [1]},
++    ):
++        with pytest.raises(ValueError):
++            iq_boost.resolve_request_iq(bad, cfg)
++
++    s_str_false = iq_boost.resolve_request_iq(
++        {"soft_land_two_stage": "false", "answer_loop_guard": "0", "deepconf_n": 4}, cfg
++    )
++    assert s_str_false.soft_land_two_stage is False
++    assert s_str_false.answer_loop_guard is False
++    assert s_str_false.deepconf_n == 4 and s_str_false.track_conf is True
++    assert s_str_false.iq_lane == (None, 0.0, 0.0, True)
++    assert iq_boost.unpack_iq_lane(iq_boost.pack_iq_lane(*s_str_false.iq_lane)) == (None, 0.0, 0.0, True)
++
++    # 3. HIGH-4: Literal <think> quoted in answer code or thinking=False chat never re-opens think_open
++    assert iq_boost.think_state_from_prompt(
++        [10, iq_boost.DSV41_ASST_ID, iq_boost.DSV41_THINK_OPEN_ID, 42, think_end, 88, iq_boost.DSV41_THINK_OPEN_ID]
++    ) == (True, False)
++    assert iq_boost.think_state_from_prompt(
++        [10, iq_boost.DSV41_ASST_ID, think_end, 88, iq_boost.DSV41_THINK_OPEN_ID]
++    ) == (False, False)
++
++    # 4. MEDIUM-1: Streaming prefix-monotonic cue stripping from reasoning_content
++    full_r = "Step 1.\n" + iq_boost.SOFT_LAND_WARN_TEXT + "Final summary."
++    prev_vis = ""
++    for k in range(1, len(full_r) + 1):
++        cur_vis = iq_boost.visible_reasoning_without_cues(full_r[:k], finished=(k == len(full_r)))
++        assert cur_vis.startswith(prev_vis)
++        prev_vis = cur_vis
++    assert prev_vis == "Step 1.\n\n\nFinal summary."
++    assert "Thinking budget" not in prev_vis
++
++    # 5. MEDIUM-3: SoftLandGate never phantom-fires Stage 1 when another gate's pivot crosses stage1_soft
++    sg = iq_boost.SoftLandGate(
++        max_tokens=8192,
++        reserve=1920,
++        close=[10, think_end, 10],
++        close_after_nl=[think_end, 10],
++        think_end=think_end,
++        boundary_ids=frozenset({10}),
++        nl_ids=frozenset({10}),
++        ends=(1,),
++        two_stage=True,
++        warn=[901, 902, 903, 10],
++        warn_after_nl=[902, 903, 10],
++    )
++    for _ in range(sg.stage1_soft - 2):
++        sg.observe(55)
++    for t in [801, 802, 803, 10]:
++        sg.observe(t)
++    assert sg.stage == 0 and not sg.warned and not sg.fired
++
++    # 6. HIGH-1: Real-tokenizer structured code, LUTs, tables, JSON, SQL, HTML limericks, and DSML tool calls
++    model_dir = os.environ.get("DSV41_MODEL_DIR", "")
++    tok_path = Path(model_dir) / "tokenizer.json" if model_dir else None
++    if tok_path is not None and tok_path.is_file():
++        from tokenizers import Tokenizer
++
++        tok = Tokenizer.from_file(str(tok_path))
++        b_ids, nl_ids = iq_boost.boundary_sets_for_tokenizer(tok)
++        na_ids = iq_boost.non_alpha_ids_for_tokenizer(tok)
++        samples = [
++            "static const int LUT[300] = {\n" + ", ".join(["0"] * 300) + "\n};\n",
++            "+------------" * 16 + "+\n" + ("|   box      " * 16 + "|\n") * 6 + "+------------" * 16 + "+\n",
++            "| " + " | ".join(f"c{i}" for i in range(120)) + " |\n| " + " | ".join(["---"] * 120) + " |\n",
++            "[\n" + ",\n".join(
++                f'  {{"id": "usr_{1000+i}", "role": "member", "active": true, "quota": {100+i}}}'
++                for i in range(45)
++            ) + "\n]\n",
++            "\n\n".join(
++                f"def test_case_{i}():\n    res = compute_value({i}, mode='strict')\n    assert res is not None and res >= 0"
++                for i in range(30)
++            ),
++            "BEGIN;\n" + "\n".join(
++                f"INSERT INTO audit_events (id, actor, action, status) VALUES ({i}, 'svc_{i}', 'READ_ITEM', 'OK');"
++                for i in range(70)
++            ) + "\nCOMMIT;\n",
++            "<ol>\n" + "\n".join(
++                f'  <li><div class="limerick"><span>Fellow #{i} named Bill</span><span>Walked up the sunny hill.</span></div></li>'
++                for i in range(25)
++            ) + "\n</ol>",
++            "<｜DSML｜ calls>\n" + "\n".join(
++                f'<｜DSML｜ invoke name="edit_cfg">\n<｜DSML｜ parameter name="module" string="true">mod_{i}</｜DSML｜ parameter>\n</｜DSML｜ invoke>'
++                for i in range(28)
++            ) + "\n</｜DSML｜ calls>",
++        ]
++        for s in samples:
++            ids = tok.encode(s, add_special_tokens=False).ids
++            ga = iq_boost.AnswerLoopGuard(
++                think_end=think_end, eos_id=1, ends=(1,), boundary_ids=b_ids, non_alpha_ids=na_ids, already_in_answer=True
++            )
++            assert ga.cut(ids) is None
++            gt = iq_boost.OverthinkLoopGuard(
++                close=[think_end], think_end=think_end, ends=(1,), boundary_ids=b_ids, nl_ids=nl_ids, non_alpha_ids=na_ids
++            )
++            assert gt.cut(ids) is None
++
+ 
+ 
+-- 
+2.43.0
+

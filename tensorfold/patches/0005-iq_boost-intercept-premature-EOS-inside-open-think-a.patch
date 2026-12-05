@@ -1,0 +1,117 @@
+From 76872dbedc005cddf55c0ef43dc3ef11479abe47 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 05:47:40 +0900
+Subject: [PATCH 5/7] iq_boost: intercept premature EOS inside open <think>
+ after Stage-1 cue so 0 empty replies escape
+
+---
+ .../families/deepseek_v41/cuda/iq_boost.py    | 23 ++++++++---
+ tests/test_deepseek_v41_iq_boost.py           | 38 +++++++++++++++++++
+ 2 files changed, 55 insertions(+), 6 deletions(-)
+
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+index 357582c..6364654 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/iq_boost.py
+@@ -56,14 +56,14 @@ DEEPCONF_PRUNE_ENV = "TF_DSV41_DEEPCONF_PRUNE"
+ 
+ # Stage-1 wrap-up / pivot cues inside <think> (deliberately contain NO <think> or </think> special tokens)
+ SOFT_LAND_WARN_TEXT = (
+-    "\n\n[Thinking budget nearly reached — let me consolidate the strongest result derived so far, "
+-    "state the final conclusion clearly, and close thinking now.]\n"
++    "\n\n[Thinking budget nearly reached — summarize the key result in 2-3 short sentences, "
++    "emit the closing think tag immediately, and then write the complete final answer in the response.]\n"
+ )
+ SOFT_LAND_WARN_AFTER_NL_TEXT = SOFT_LAND_WARN_TEXT[1:]
+ 
+ LOOP_PIVOT_TEXT = (
+-    "\n\n[Loop detected — stop repeating the previous check, step back, commit to the best supported "
+-    "conclusion from your work so far, and close thinking now.]\n"
++    "\n\n[Loop detected — stop repeating the previous check, summarize your best conclusion in 2-3 short sentences, "
++    "emit the closing think tag immediately, and then write the final answer in the response.]\n"
+ )
+ LOOP_PIVOT_AFTER_NL_TEXT = LOOP_PIVOT_TEXT[1:]
+ 
+@@ -561,9 +561,16 @@ class SoftLandGate:
+             return None
+         for i, raw in enumerate(tokens):
+             tok = int(raw)
+-            if tok == self.think_end or tok in self.ends:
++            if tok == self.think_end:
+                 return None
+             pos = self.count + i + 1
++            if tok in self.ends:
++                # Never allow premature EOS inside open <think> once Stage 1 / soft-landing zone is active:
++                # replace EOS with </think>\n\n so the already-derived conclusion is emitted into visible content!
++                if self.stage == 1 or (self.stage1_soft > 0 and pos >= self.stage1_soft) or pos >= self.soft_start:
++                    self._expected_stage2_pos = self._stage2_pos(i, self.close)
++                    return i, list(self.close)
++                return None
+             if self.use_stage1 and self.stage == 0:
+                 if pos >= self.stage1_soft and tok in self.boundary_ids:
+                     fix = self.warn_after_nl if tok in self.nl_ids else self.warn
+@@ -712,7 +719,11 @@ class OverthinkLoopGuard:
+         try:
+             for i, raw in enumerate(tokens):
+                 tok = int(raw)
+-                if tok == self.think_end or tok in self.ends:
++                if tok == self.think_end:
++                    return None
++                if tok in self.ends:
++                    if self.pivoted:
++                        return i, list(self.close)
+                     return None
+                 if self.pivoted:
+                     hit2 = self._step_post_pivot(tok)
+diff --git a/tests/test_deepseek_v41_iq_boost.py b/tests/test_deepseek_v41_iq_boost.py
+index ff971fe..2a04f03 100644
+--- a/tests/test_deepseek_v41_iq_boost.py
++++ b/tests/test_deepseek_v41_iq_boost.py
+@@ -431,6 +431,44 @@ def test_vprod18_two_stage_soft_land_and_adaptive_reserve():
+     assert gate_b.fired and gate_b.warned and gate_b.stage == 2 and gate_b.forced_close
+     assert think_end in out_b and out_b[-3:] == [95, 96, 1]
+ 
++    # Case C: Model writes summary after Stage 1 and tries to emit premature EOS (1) before </think> ->
++    # SoftLandGate intercepts EOS, replaces with close (\n</think>\n\n), and resumes for visible answer!
++    gate_c = iq_boost.SoftLandGate(
++        max_tokens=8192,
++        reserve=1920,
++        close=[nl, think_end, nl2],
++        close_after_nl=[think_end, nl2],
++        think_end=think_end,
++        boundary_ids=frozenset({nl}),
++        nl_ids=frozenset({nl}),
++        ends=(1,),
++        two_stage=True,
++        adaptive=False,
++        warn=warn,
++        warn_after_nl=warn_nl,
++    )
++    calls_c = []
++
++    def gen_c(ids, count, feed):
++        calls_c.append(len(ids))
++        if len(calls_c) == 1:
++            for idx in range(count):
++                tok = nl if (idx + 1) == gate_c.stage1_soft + 2 else 55
++                if feed([tok]):
++                    break
++        elif len(calls_c) == 2:
++            # Summary followed by premature EOS (1) WITHOUT think_end!
++            feed([71, 72, 73, 1])
++        else:
++            feed([97, 98, 1])
++        return {"rounds": 1}
++
++    out_c: list[int] = []
++    generate_gated(gen_c, [10, 128804, 128821], 8192, [gate_c], lambda new: (out_c.extend(new), 1 in out_c)[1])
++    assert len(calls_c) == 3
++    assert gate_c.stage == 2 and gate_c.forced_close
++    assert think_end in out_c and out_c[-3:] == [97, 98, 1]
++
+ 
+ def test_vprod18_loop_pivot_and_answer_loop_guard():
+     think_end = 128822
+-- 
+2.43.0
+
